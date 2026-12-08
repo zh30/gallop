@@ -1,0 +1,2279 @@
+//! Stateful Gallop Runtime combining Metal model execution, tokenizer, Radix Prefix Cache,
+//! DSpark speculative telemetry, macOS hardware introspection, and streaming generation.
+
+use crate::chat_protocol::{
+    render_inkling2_prompt, EOS_TOKEN_ID, InklingStreamParser, ParsedStreamEvent,
+    TOK_END_MESSAGE, TOK_MSG_USER,
+};
+use crate::dspark::DsparkMetalModel;
+use crate::model::{Inkling2MetalModel, LogitsMode, SwaConvCheckpoint};
+use crate::qwen4_cache::{compute_qwen4_model_fingerprint, Qwen4PrefixCache};
+use crate::qwen4_chat_protocol::{render_qwen4_prompt, Qwen4StreamParser};
+use crate::qwen4_model::{Qwen4FullPrefixSnapshot, Qwen4MetalModel, Qwen4StateCheckpoint};
+use crate::radix_cache::{compute_model_fingerprint_with_precision, TieredPrefixCache};
+use crate::speculator::{
+    propose_suffix_draft, sample_temperature_fast, verify_speculative_block,
+    verify_speculative_block_exact, DsparkTracker,
+};
+use anyhow::{Context, Result};
+use gallop_metal::MetalContext;
+use gallop_protocol::{
+    ChatCompletionRequest, EngineConfig, EngineState, KvPrecision, MemoryBreakdown,
+    ModelArchitecture, ModelDescriptor, ReasoningEffort, StopCondition, TelemetrySnapshot,
+};
+use gallop_weights::{
+    detect_model_architecture, discover_local_models, DetectedArchitecture, Inkling2ModelFiles,
+    Qwen4ModelFiles,
+};
+use parking_lot::{Mutex, RwLock};
+use rand::SeedableRng;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokenizers::Tokenizer;
+
+const MAX_QUEUED_REQUESTS: usize = 12;
+const MIN_GENERATION_HEADROOM_TOKENS: usize = 16;
+const MAX_L2_L3_SNAPSHOT_TOKENS: usize = 65_536;
+const MAX_L1_SWA_CHECKPOINTS: usize = 6;
+const MAX_QWEN4_L1_CHECKPOINTS: usize = 8;
+
+#[derive(Debug, Clone)]
+pub enum PreflightError {
+    ModelNotLoaded,
+    ServerBusy {
+        queued: usize,
+        max_queued: usize,
+    },
+    ContextLengthExceeded {
+        prompt_tokens: usize,
+        max_context_tokens: usize,
+    },
+    EmptyPrompt,
+    Tokenize(String),
+}
+
+struct PreflightState {
+    tokenizer: Option<Arc<Tokenizer>>,
+    architecture: Option<ModelArchitecture>,
+    max_context_tokens: usize,
+    default_effort: ReasoningEffort,
+}
+
+/// Active bytes read per B=1 decode step (Inkling-2-Mini ≈ 4.04 GB).
+const INKLING2_ACTIVE_BYTES_PER_DECODE: f64 = 4.04e9;
+/// Active bytes read per B=1 decode step for Qwen4-35B-A3B 4-bit (~3B active params × 0.56 B/param + LM head + DeltaNet/QSA state ≈ 2.25 GB).
+const QWEN4_ACTIVE_BYTES_PER_DECODE: f64 = 2.25e9;
+
+pub struct HardwareInfo {
+    pub gpu_name: String,
+    pub gpu_cores: u32,
+    pub metal_version: String,
+    pub total_system_mib: u64,
+    pub wired_limit_mib: u64,
+    pub bandwidth_ceiling_gbs: f32,
+}
+
+impl HardwareInfo {
+    pub fn probe(ctx: &MetalContext) -> Self {
+        let total_mem_bytes = sysctl_u64("hw.memsize").unwrap_or(64 * 1024 * 1024 * 1024);
+        let total_system_mib = total_mem_bytes / (1024 * 1024);
+        let wired_limit_mib = ctx.recommended_max_working_set_bytes / (1024 * 1024);
+
+        let gpu_name = ctx.device_name.clone();
+        // M2 Max bandwidth ceiling is 400 GB/s; detect M2 Ultra (800), M3/M4 Max (400/546), Pro (200)
+        let (gpu_cores, bandwidth_ceiling_gbs) = if gpu_name.contains("M2 Max") {
+            (38, 400.0)
+        } else if gpu_name.contains("M2 Ultra") {
+            (76, 800.0)
+        } else if gpu_name.contains("M3 Max") {
+            (40, 400.0)
+        } else if gpu_name.contains("M4 Max") {
+            (40, 546.0)
+        } else {
+            (32, 400.0)
+        };
+
+        Self {
+            gpu_name,
+            gpu_cores,
+            metal_version: "Metal 4 (MSL 3.2)".to_string(),
+            total_system_mib,
+            wired_limit_mib,
+            bandwidth_ceiling_gbs,
+        }
+    }
+}
+
+fn sysctl_u64(key: &str) -> Option<u64> {
+    let out = Command::new("sysctl").args(["-n", key]).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    s.trim().parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillReport {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub created_cache_tokens: usize,
+}
+
+pub struct GenerationSummary {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub created_cache_tokens: usize,
+    pub completion_tokens: usize,
+    pub finish_reason: String,
+    pub matched_stop_sequence: Option<String>,
+}
+
+pub struct GallopRuntime {
+    pub metal: Arc<MetalContext>,
+    pub hw: HardwareInfo,
+    inner: Mutex<RuntimeInner>,
+    /// Lock-free / non-blocking telemetry snapshot updated during prefill & decode so GPUI
+    /// and `/health` ALWAYS respond in <1ms even while a long inference is running on Metal.
+    telemetry_cache: RwLock<TelemetrySnapshot>,
+    /// Lock-free preflight validation state so HTTP 400 `context_length_exceeded` & 503 busy checks
+    /// never wait behind an active 128K prefill lock!
+    preflight: RwLock<PreflightState>,
+    /// Number of requests currently executing or queued waiting for the GPU inference lock.
+    queued_requests: AtomicUsize,
+}
+
+struct RuntimeInner {
+    config: EngineConfig,
+    state: EngineState,
+    status_message: String,
+    active_model_id: String,
+    active_model_name: String,
+    active_architecture: Option<ModelArchitecture>,
+    available_models: Vec<ModelDescriptor>,
+    model: Option<Inkling2MetalModel>,
+    /// Native Qwen4-35B-A3B Metal 4 model (mutually exclusive with `model` to stay cleanly inside 64GB UMA).
+    qwen4_model: Option<Qwen4MetalModel>,
+    /// Compact L1 recurrent state checkpoints for Qwen4 multi-turn prefix reuse (~63 MiB each).
+    qwen4_checkpoints: Vec<Qwen4StateCheckpoint>,
+    /// L2 UMA + L3 NVMe persistent prefix cache for Qwen4-35B-A3B (survives restarts & hot-swaps!).
+    qwen4_cache: Qwen4PrefixCache,
+    /// Official GPU-resident DSpark neural draft model (`mtp.safetensors`, Q4_0 3-layer + folded Q8_0 Markov head).
+    dspark_model: Option<DsparkMetalModel>,
+    /// True when `dspark_model`'s 3-layer context KV cache + `f_rnn` is 100% lockstep-synced with `live_seq_tokens`.
+    dspark_synced: bool,
+    tokenizer: Option<Tokenizer>,
+    tok_end_message: Option<u32>,
+    tok_msg_user: Option<u32>,
+    cache: TieredPrefixCache,
+    /// Exact token sequence whose Full KV + SWA/DeltaNet + short-conv states are currently live in the active model.
+    live_seq_tokens: Vec<u32>,
+    /// Bit-exact L1 (SWA ring + short-conv) checkpoints keyed by prefix length for zero-corruption rewind!
+    live_swa_checkpoints: Vec<SwaConvCheckpoint>,
+    dspark: DsparkTracker,
+    decode_tok_s: f32,
+    prefill_tok_s: f32,
+    last_ttft_ms: f32,
+    active_requests: u32,
+    total_requests_served: u64,
+    total_tokens_generated: u64,
+}
+
+fn default_models_root() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".gallop/models")
+}
+
+fn map_arch(a: DetectedArchitecture) -> ModelArchitecture {
+    match a {
+        DetectedArchitecture::Inkling2Mini => ModelArchitecture::Inkling2Mini,
+        DetectedArchitecture::Qwen4Moe => ModelArchitecture::Qwen4Moe,
+    }
+}
+
+fn scan_model_descriptors(active_dir: Option<&Path>) -> Vec<ModelDescriptor> {
+    let root = default_models_root();
+    let discovered = discover_local_models(&root, active_dir);
+    let canon_active = active_dir
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    discovered
+        .into_iter()
+        .map(|m| {
+            let arch = map_arch(m.architecture);
+            let canon_m = std::fs::canonicalize(&m.dir).unwrap_or_else(|_| m.dir.clone());
+            let is_active = canon_active.as_ref().map(|a| a == &canon_m).unwrap_or(false);
+            ModelDescriptor {
+                id: m.id,
+                display_name: m.display_name,
+                architecture: arch,
+                dir: m.dir,
+                disk_size_mib: m.disk_size_mib,
+                recommended_context: m.recommended_context,
+                supports_dspark: arch.supports_dspark(),
+                is_active,
+            }
+        })
+        .collect()
+}
+
+fn default_l3_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".gallop/cache")
+}
+
+impl GallopRuntime {
+    pub fn new(config: EngineConfig) -> Result<Self> {
+        let metal = Arc::new(MetalContext::new().context("initializing Metal on Apple Silicon")?);
+        let hw = HardwareInfo::probe(&metal);
+
+        // Allocate up to 6 GiB L2 UMA Pool (clamped to half of KV budget, min 2 GiB) + 6 GiB L3 NVMe disk cache
+        let l2_mib = (config.kv_memory_budget_mib / 2).clamp(2048, 6144);
+        let cache = TieredPrefixCache::new(
+            config.enable_radix_cache,
+            l2_mib * 1024 * 1024,
+            6 * 1024 * 1024 * 1024,
+            default_l3_cache_dir(),
+            0,
+        );
+        let dspark = DsparkTracker::new(config.enable_dspark, false);
+
+        let initial_max_ctx = config.max_context_tokens;
+        let initial_effort = config.default_reasoning_effort;
+        let available_models = scan_model_descriptors(None);
+        let initial_inner = RuntimeInner {
+            config,
+            state: EngineState::Stopped,
+            status_message: "Engine idle — select Inkling 2 Mini or Qwen4-35B-A3B to load".into(),
+            active_model_id: String::new(),
+            active_model_name: String::new(),
+            active_architecture: None,
+            available_models,
+            model: None,
+            qwen4_model: None,
+            qwen4_checkpoints: Vec::new(),
+            qwen4_cache: Qwen4PrefixCache::new(Qwen4PrefixCache::default_cache_dir()),
+            dspark_model: None,
+            dspark_synced: false,
+            tokenizer: None,
+            tok_end_message: None,
+            tok_msg_user: None,
+            cache,
+            live_seq_tokens: Vec::new(),
+            live_swa_checkpoints: Vec::new(),
+            dspark,
+            decode_tok_s: 0.0,
+            prefill_tok_s: 0.0,
+            last_ttft_ms: 0.0,
+            active_requests: 0,
+            total_requests_served: 0,
+            total_tokens_generated: 0,
+        };
+        let initial_snap = Self::build_snapshot(&hw, &initial_inner);
+
+        Ok(Self {
+            metal,
+            hw,
+            inner: Mutex::new(initial_inner),
+            telemetry_cache: RwLock::new(initial_snap),
+            preflight: RwLock::new(PreflightState {
+                tokenizer: None,
+                architecture: None,
+                max_context_tokens: initial_max_ctx,
+                default_effort: initial_effort,
+            }),
+            queued_requests: AtomicUsize::new(0),
+        })
+    }
+
+    fn build_snapshot(hw: &HardwareInfo, g: &RuntimeInner) -> TelemetrySnapshot {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let (weights_mib, dspark_mib, kv_cache_mib, scratch_arena_mib, ple_mmap_mib) =
+            if let Some(m) = &g.model {
+                (
+                    m.files.weights_size_mib(),
+                    m.files.dspark_size_mib(),
+                    (m.kv_arena.total_bytes() as u64) / (1024 * 1024),
+                    (m.scratch.total_bytes() as u64) / (1024 * 1024),
+                    0u64,
+                )
+            } else if let Some(q) = &g.qwen4_model {
+                (
+                    q.files.gpu_weights_mib(),
+                    0u64,
+                    (q.state_arena.total_bytes() as u64) / (1024 * 1024),
+                    (q.scratch.total_bytes() as u64) / (1024 * 1024),
+                    q.files.ple_mmap_mib(),
+                )
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+
+        let radix_stats = g.cache.stats(g.live_seq_tokens.len());
+        let l1_ckpt_mib: u64 = if g.qwen4_model.is_some() {
+            g.qwen4_checkpoints
+                .iter()
+                .map(|c| c.byte_size() as u64)
+                .sum::<u64>()
+                / (1024 * 1024)
+        } else {
+            g.live_swa_checkpoints
+                .iter()
+                .map(|c| c.byte_size() as u64)
+                .sum::<u64>()
+                / (1024 * 1024)
+        };
+        let radix_prefix_mib = g.cache.l2_used_mib() + l1_ckpt_mib;
+
+        let active_bytes_per_decode = match g.active_architecture {
+            Some(ModelArchitecture::Qwen4Moe) => QWEN4_ACTIVE_BYTES_PER_DECODE,
+            _ => INKLING2_ACTIVE_BYTES_PER_DECODE,
+        };
+        let effective_bandwidth_gbs =
+            ((g.decode_tok_s as f64 * active_bytes_per_decode) / 1e9) as f32;
+        let bandwidth_util_pct =
+            ((effective_bandwidth_gbs / hw.bandwidth_ceiling_gbs) * 100.0).min(100.0);
+
+        TelemetrySnapshot {
+            timestamp_ms: now_ms,
+            state: g.state,
+            status_message: g.status_message.clone(),
+            gpu_name: hw.gpu_name.clone(),
+            gpu_cores: hw.gpu_cores,
+            metal_version: hw.metal_version.clone(),
+            bandwidth_ceiling_gbs: hw.bandwidth_ceiling_gbs,
+            decode_tok_s: g.decode_tok_s,
+            prefill_tok_s: g.prefill_tok_s,
+            last_ttft_ms: g.last_ttft_ms,
+            effective_bandwidth_gbs,
+            bandwidth_util_pct,
+            active_requests: g.active_requests,
+            total_requests_served: g.total_requests_served,
+            total_tokens_generated: g.total_tokens_generated,
+            memory: MemoryBreakdown {
+                total_system_mib: hw.total_system_mib,
+                wired_limit_mib: hw.wired_limit_mib,
+                weights_mib,
+                dspark_mib,
+                kv_cache_mib,
+                radix_prefix_mib,
+                scratch_arena_mib,
+                ple_mmap_mib,
+            },
+            dspark: g.dspark.stats(),
+            radix: radix_stats,
+            config: g.config.clone(),
+            active_model_id: g.active_model_id.clone(),
+            active_model_name: g.active_model_name.clone(),
+            active_architecture: g.active_architecture,
+            available_models: g.available_models.clone(),
+        }
+    }
+
+    #[inline]
+    fn publish_telemetry(&self, g: &RuntimeInner) {
+        *self.telemetry_cache.write() = Self::build_snapshot(&self.hw, g);
+    }
+
+    pub fn scan_models(&self) -> Vec<ModelDescriptor> {
+        let mut g = self.inner.lock();
+        let active_dir = if g.model.is_some() || g.qwen4_model.is_some() {
+            Some(g.config.model_dir.as_path())
+        } else {
+            None
+        };
+        g.available_models = scan_model_descriptors(active_dir);
+        self.publish_telemetry(&g);
+        g.available_models.clone()
+    }
+
+    pub fn select_model(&self, model_id: &str) -> Result<()> {
+        let target_dir = {
+            let mut g = self.inner.lock();
+            let active_dir = if g.model.is_some() || g.qwen4_model.is_some() {
+                Some(g.config.model_dir.as_path())
+            } else {
+                None
+            };
+            g.available_models = scan_model_descriptors(active_dir);
+            let needle = model_id.trim().to_ascii_lowercase();
+            // If already active, no-op!
+            if (g.model.is_some() || g.qwen4_model.is_some())
+                && g.active_model_id.eq_ignore_ascii_case(&needle)
+            {
+                return Ok(());
+            }
+            let found = g
+                .available_models
+                .iter()
+                .find(|m| {
+                    m.id.eq_ignore_ascii_case(&needle)
+                        || m.display_name.eq_ignore_ascii_case(&needle)
+                })
+                .or_else(|| {
+                    // Longest matching local model id prevents "qwen4-35b-a3b" from shadowing
+                    // "qwen4-35b-a3b-uncensored".
+                    g.available_models
+                        .iter()
+                        .filter(|m| needle.contains(&m.id.to_ascii_lowercase()))
+                        .max_by_key(|m| m.id.len())
+                })
+                .map(|m| m.dir.clone());
+            found.ok_or_else(|| anyhow::anyhow!("local model '{model_id}' not found in ~/.gallop/models"))?
+        };
+        self.load_model(target_dir)
+    }
+
+    /// Ensure the requested model ID is loaded before preflight/inference.
+    /// - Empty string or Claude/Anthropic aliases (`claude-*`, `auto*`, `sonnet*`, `opus*`, `haiku*`)
+    ///   route immediately (0ms) to the currently active local model so Claude Code background
+    ///   Haiku/subagent calls NEVER trigger a reload or 404!
+    /// - If it explicitly matches a *different* discovered local model, performs exclusive hot-swap cleanly.
+    pub fn ensure_model_for_request(&self, requested_model: &str) -> Result<()> {
+        let trimmed = requested_model.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let target_id: Option<String> = {
+            let snap = self.telemetry_cache.read();
+            let is_loaded = snap.active_architecture.is_some();
+            if is_loaded && snap.active_model_id.eq_ignore_ascii_case(trimmed) {
+                None
+            } else {
+                let needle = trimmed.to_ascii_lowercase();
+                let best_match = snap
+                    .available_models
+                    .iter()
+                    .find(|m| {
+                        m.id.eq_ignore_ascii_case(&needle)
+                            || m.display_name.eq_ignore_ascii_case(&needle)
+                    })
+                    .or_else(|| {
+                        snap.available_models
+                            .iter()
+                            .filter(|m| needle.contains(&m.id.to_ascii_lowercase()))
+                            .max_by_key(|m| m.id.len())
+                    });
+                match best_match {
+                    Some(m) if is_loaded && m.id.eq_ignore_ascii_case(&snap.active_model_id) => None,
+                    Some(m) => Some(m.id.clone()),
+                    None => None,
+                }
+            }
+        };
+        if let Some(id) = target_id {
+            tracing::info!(target_model = %id, requested = %trimmed, "Auto-switching active local model for incoming request");
+            self.select_model(&id)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_model(&self, model_dir: PathBuf) -> Result<()> {
+        let (max_ctx, kv_precision, default_effort) = {
+            let mut g = self.inner.lock();
+            // Exclusive hot-swap: ALWAYS release previous model's GPU Metal buffers BEFORE
+            // mapping/allocating the new model so 64 GB UMA never sees two models resident at once!
+            if let Some(m) = g.model.as_mut() {
+                m.kv_arena.reset_and_zeroize();
+            }
+            // Preserve valuable live Qwen4 prefix to L2 + L3 NVMe BEFORE hot-swapping away!
+            let preserved_q4 = if g.config.enable_radix_cache
+                && g.live_seq_tokens.len() >= 1024
+                && g.live_seq_tokens.len() <= MAX_L2_L3_SNAPSHOT_TOKENS
+            {
+                g.qwen4_model.as_ref().map(|q| {
+                    let cr = q.files.config.text_config.indexer_compress_ratio;
+                    Arc::new(q.state_arena.capture_full_snapshot(&g.live_seq_tokens, cr))
+                })
+            } else {
+                None
+            };
+            if let Some(snap) = preserved_q4 {
+                g.qwen4_cache.insert_l2(snap.clone(), false);
+                g.qwen4_cache.persist_l3_async(snap);
+            }
+            if let Some(q) = g.qwen4_model.as_mut() {
+                q.state_arena.zeroize_all();
+            }
+            if let Some(dm) = g.dspark_model.as_mut() {
+                dm.reset();
+            }
+            g.model = None;
+            g.qwen4_model = None;
+            g.qwen4_checkpoints.clear();
+            g.dspark_model = None;
+            g.dspark_synced = false;
+            g.tokenizer = None;
+            g.live_seq_tokens.clear();
+            for mut ckpt in g.live_swa_checkpoints.drain(..) {
+                ckpt.zeroize();
+            }
+            g.cache.purge_and_zeroize();
+            g.active_architecture = None;
+            g.state = EngineState::LoadingWeights;
+            g.config.model_dir = model_dir.clone();
+            g.status_message = format!("Zero-copy mapping weights from {}...", model_dir.display());
+            {
+                let mut pf = self.preflight.write();
+                pf.tokenizer = None;
+                pf.architecture = None;
+            }
+            self.publish_telemetry(&g);
+            (
+                g.config.max_context_tokens,
+                g.config.kv_precision,
+                g.config.default_reasoning_effort,
+            )
+        };
+
+        let detected = match detect_model_architecture(&model_dir) {
+            Ok(a) => a,
+            Err(e) => {
+                let mut g = self.inner.lock();
+                g.state = EngineState::Error;
+                g.status_message = format!("Model detection failed: {e}");
+                self.publish_telemetry(&g);
+                return Err(e.into());
+            }
+        };
+
+        match detected {
+            DetectedArchitecture::Inkling2Mini => {
+                let files = match Inkling2ModelFiles::open(&model_dir) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut g = self.inner.lock();
+                        g.state = EngineState::Error;
+                        g.status_message = format!("Weight load failed: {e}");
+                        self.publish_telemetry(&g);
+                        return Err(e.into());
+                    }
+                };
+
+                let tokenizer = Tokenizer::from_file(&files.tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("failed loading tokenizer.json: {e}"))?;
+
+                let has_dspark = files.dspark_weights.is_some();
+                let model_fp = compute_model_fingerprint_with_precision(
+                    &model_dir,
+                    files.weights_size_mib(),
+                    kv_precision,
+                );
+                let tok_end_message = tokenizer.token_to_id(TOK_END_MESSAGE);
+                let tok_msg_user = tokenizer.token_to_id(TOK_MSG_USER);
+                let mut model = Inkling2MetalModel::load_with_precision(
+                    self.metal.clone(),
+                    files,
+                    max_ctx,
+                    2048,
+                    kv_precision,
+                )?;
+                let dspark_model = if has_dspark {
+                    match DsparkMetalModel::load(&model) {
+                        Ok(dm) => {
+                            model.capture_dspark_taps = true;
+                            tracing::info!(
+                                "Official GPU DSpark neural draft engine loaded (Q4_0 3L + folded Markov head)"
+                            );
+                            Some(dm)
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed loading DSpark draft engine; falling back to suffix speculator"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let dspark_loaded = dspark_model.is_some();
+                let tok_arc = Arc::new(tokenizer.clone());
+
+                let mut g = self.inner.lock();
+                g.dspark = DsparkTracker::new(g.config.enable_dspark, dspark_loaded);
+                g.dspark_model = dspark_model;
+                g.dspark_synced = dspark_loaded;
+                g.model = Some(model);
+                g.qwen4_model = None;
+                g.tokenizer = Some(tokenizer);
+                g.tok_end_message = tok_end_message;
+                g.tok_msg_user = tok_msg_user;
+                g.cache.set_model_fingerprint(model_fp);
+                g.available_models = scan_model_descriptors(Some(&model_dir));
+                let active_desc = g.available_models.iter().find(|m| m.is_active).cloned();
+                g.active_model_id = active_desc
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "inkling-2-mini".into());
+                g.active_model_name = active_desc
+                    .as_ref()
+                    .map(|m| m.display_name.clone())
+                    .unwrap_or_else(|| "Inkling 2 Mini".into());
+                g.active_architecture = Some(ModelArchitecture::Inkling2Mini);
+                g.state = EngineState::Ready;
+                let kv_label = match kv_precision {
+                    KvPrecision::Fp16 => "FP16",
+                    KvPrecision::Q8_0 => "Q8_0",
+                };
+                g.status_message = format!(
+                    "Inkling 2 Mini resident in UMA (DSpark: {}, KV: {kv_label}, MaxCtx: {}K)",
+                    if dspark_loaded { "loaded" } else { "missing" },
+                    max_ctx / 1024
+                );
+                {
+                    let mut pf = self.preflight.write();
+                    pf.tokenizer = Some(tok_arc);
+                    pf.architecture = Some(ModelArchitecture::Inkling2Mini);
+                    pf.max_context_tokens = max_ctx;
+                    pf.default_effort = default_effort;
+                }
+                self.publish_telemetry(&g);
+                Ok(())
+            }
+            DetectedArchitecture::Qwen4Moe => {
+                let files = match Qwen4ModelFiles::open(&model_dir) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut g = self.inner.lock();
+                        g.state = EngineState::Error;
+                        g.status_message = format!("Qwen4 weight load failed: {e}");
+                        self.publish_telemetry(&g);
+                        return Err(e.into());
+                    }
+                };
+                let tokenizer = Tokenizer::from_file(&files.tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("failed loading Qwen4 tokenizer.json: {e}"))?;
+                let gpu_weights_mib = files.gpu_weights_mib();
+                let gpu_gib = gpu_weights_mib as f32 / 1024.0;
+                let ple_gib = files.ple_mmap_mib() as f32 / 1024.0;
+                let qwen4_fp = compute_qwen4_model_fingerprint(&model_dir, gpu_weights_mib);
+                let qwen4_model = Qwen4MetalModel::load(self.metal.clone(), files, max_ctx)?;
+                let actual_max_ctx = qwen4_model.state_arena.max_context_tokens;
+                let tok_arc = Arc::new(tokenizer.clone());
+
+                let mut g = self.inner.lock();
+                g.dspark = DsparkTracker::new(false, false);
+                g.dspark_model = None;
+                g.dspark_synced = false;
+                g.model = None;
+                g.qwen4_model = Some(qwen4_model);
+                g.qwen4_checkpoints.clear();
+                g.qwen4_cache.set_model_fingerprint(qwen4_fp);
+                g.tokenizer = Some(tokenizer);
+                g.tok_end_message = None;
+                g.tok_msg_user = None;
+                g.available_models = scan_model_descriptors(Some(&model_dir));
+                let active_desc = g.available_models.iter().find(|m| m.is_active).cloned();
+                g.active_model_id = active_desc
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "qwen4-35b-a3b".into());
+                g.active_model_name = active_desc
+                    .as_ref()
+                    .map(|m| m.display_name.clone())
+                    .unwrap_or_else(|| "Qwen4 35B-A3B".into());
+                g.active_architecture = Some(ModelArchitecture::Qwen4Moe);
+                g.state = EngineState::Ready;
+                g.status_message = format!(
+                    "Qwen4 35B-A3B ready (GPU: {gpu_gib:.1} GiB, MMap PLE: {ple_gib:.1} GiB, QSA+DeltaNet, MaxCtx: {}K)",
+                    actual_max_ctx / 1024
+                );
+                {
+                    let mut pf = self.preflight.write();
+                    pf.tokenizer = Some(tok_arc);
+                    pf.architecture = Some(ModelArchitecture::Qwen4Moe);
+                    pf.max_context_tokens = actual_max_ctx;
+                    pf.default_effort = default_effort;
+                }
+                self.publish_telemetry(&g);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn unload_model(&self) {
+        let mut g = self.inner.lock();
+        if let Some(m) = g.model.as_mut() {
+            m.kv_arena.reset_and_zeroize();
+        }
+        if let Some(q) = g.qwen4_model.as_mut() {
+            q.state_arena.zeroize_all();
+        }
+        if let Some(dm) = g.dspark_model.as_mut() {
+            dm.reset();
+        }
+        g.model = None;
+        g.qwen4_model = None;
+        g.qwen4_checkpoints.clear();
+        g.dspark_model = None;
+        g.dspark_synced = false;
+        g.tokenizer = None;
+        g.tok_end_message = None;
+        g.tok_msg_user = None;
+        g.active_model_id.clear();
+        g.active_model_name.clear();
+        g.active_architecture = None;
+        g.available_models = scan_model_descriptors(None);
+        g.cache.purge_and_zeroize();
+        g.live_seq_tokens.clear();
+        for mut ckpt in g.live_swa_checkpoints.drain(..) {
+            ckpt.zeroize();
+        }
+        g.state = EngineState::Stopped;
+        g.status_message = "Model unloaded and unified memory released".into();
+        {
+            let mut pf = self.preflight.write();
+            pf.tokenizer = None;
+            pf.architecture = None;
+        }
+        self.publish_telemetry(&g);
+    }
+
+    pub fn update_config(&self, cfg: EngineConfig) {
+        let reload_dir = {
+            let mut g = self.inner.lock();
+            let is_loaded = g.model.is_some() || g.qwen4_model.is_some();
+            let needs_reload = is_loaded
+                && (g.config.kv_precision != cfg.kv_precision
+                    || g.config.max_context_tokens != cfg.max_context_tokens
+                    || g.config.model_dir != cfg.model_dir);
+            g.cache.set_enabled(cfg.enable_radix_cache);
+            g.dspark.enabled = cfg.enable_dspark && g.active_architecture == Some(ModelArchitecture::Inkling2Mini);
+            g.config = cfg.clone();
+            {
+                let mut pf = self.preflight.write();
+                pf.max_context_tokens = cfg.max_context_tokens;
+                pf.default_effort = cfg.default_reasoning_effort;
+            }
+            self.publish_telemetry(&g);
+            if needs_reload {
+                Some(cfg.model_dir)
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = reload_dir {
+            tracing::info!(dir = %dir.display(), "Reloading model to apply updated config");
+            if let Err(e) = self.load_model(dir) {
+                tracing::error!(error = %e, "Failed reloading model after config update");
+            }
+        }
+    }
+
+    /// Lock-free exact token count for Anthropic `POST /v1/messages/count_tokens`.
+    /// Never acquires the GPU inference lock and never rejects oversized prompts so
+    /// Claude Code can inspect context size and trigger `/compact` accurately in <5ms.
+    pub fn count_prompt_tokens(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> std::result::Result<usize, PreflightError> {
+        let (tok_arc, arch, default_effort) = {
+            let pf = self.preflight.read();
+            (pf.tokenizer.clone(), pf.architecture, pf.default_effort)
+        };
+        let tokenizer = tok_arc.ok_or(PreflightError::ModelNotLoaded)?;
+        let prompt_str = match arch {
+            Some(ModelArchitecture::Qwen4Moe) => render_qwen4_prompt(req, default_effort).0,
+            _ => render_inkling2_prompt(req, default_effort),
+        };
+        let encoding = tokenizer
+            .encode(prompt_str.as_str(), false)
+            .map_err(|e| PreflightError::Tokenize(e.to_string()))?;
+        Ok(encoding.get_ids().len())
+    }
+
+    /// Lock-free preflight validation run BEFORE starting an HTTP SSE stream.
+    /// Returns `PreflightError::ContextLengthExceeded` so OpenAI / Anthropic clients receive true HTTP 400
+    /// and can automatically trigger `/compact` instead of crashing or hanging!
+    pub fn preflight_validate_request(&self, req: &ChatCompletionRequest) -> std::result::Result<usize, PreflightError> {
+        let queued = self.queued_requests.load(Ordering::Acquire);
+        if queued >= MAX_QUEUED_REQUESTS {
+            return Err(PreflightError::ServerBusy {
+                queued,
+                max_queued: MAX_QUEUED_REQUESTS,
+            });
+        }
+        let (tok_arc, arch, max_ctx, default_effort) = {
+            let pf = self.preflight.read();
+            (
+                pf.tokenizer.clone(),
+                pf.architecture,
+                pf.max_context_tokens,
+                pf.default_effort,
+            )
+        };
+        let tokenizer = tok_arc.ok_or(PreflightError::ModelNotLoaded)?;
+        let prompt_str = match arch {
+            Some(ModelArchitecture::Qwen4Moe) => render_qwen4_prompt(req, default_effort).0,
+            _ => render_inkling2_prompt(req, default_effort),
+        };
+        let encoding = tokenizer
+            .encode(prompt_str.as_str(), false)
+            .map_err(|e| PreflightError::Tokenize(e.to_string()))?;
+        let prompt_len = encoding.get_ids().len();
+        if prompt_len == 0 {
+            return Err(PreflightError::EmptyPrompt);
+        }
+        if prompt_len + MIN_GENERATION_HEADROOM_TOKENS > max_ctx {
+            return Err(PreflightError::ContextLengthExceeded {
+                prompt_tokens: prompt_len,
+                max_context_tokens: max_ctx,
+            });
+        }
+        Ok(prompt_len)
+    }
+
+    pub fn purge_and_zeroize_cache(&self) {
+        let mut g = self.inner.lock();
+        g.cache.purge_and_zeroize();
+        g.live_seq_tokens.clear();
+        for mut ckpt in g.live_swa_checkpoints.drain(..) {
+            ckpt.zeroize();
+        }
+        g.qwen4_checkpoints.clear();
+        if let Some(m) = g.model.as_mut() {
+            m.kv_arena.reset_and_zeroize();
+        }
+        if let Some(q) = g.qwen4_model.as_mut() {
+            q.state_arena.zeroize_all();
+        }
+        if let Some(dm) = g.dspark_model.as_mut() {
+            dm.reset();
+            g.dspark_synced = true;
+        }
+        g.status_message = "KV cache, DeltaNet/conv states, and prefix checkpoints securely zeroized".into();
+        self.publish_telemetry(&g);
+    }
+
+    /// Non-blocking telemetry read for GPUI Control Center & `/health` (never waits on inference lock).
+    pub fn telemetry(&self) -> TelemetrySnapshot {
+        let mut snap = self.telemetry_cache.read().clone();
+        snap.timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(snap.timestamp_ms);
+        snap
+    }
+
+    /// Run a complete chat completion request, streaming parsed `ParsedStreamEvent`s via `on_event`
+    /// and checking `is_cancelled()` between prefill chunks & decode tokens.
+    pub fn generate_chat<F, C>(
+        &self,
+        req: &ChatCompletionRequest,
+        on_event: F,
+        is_cancelled: C,
+    ) -> Result<GenerationSummary>
+    where
+        F: FnMut(ParsedStreamEvent),
+        C: Fn() -> bool,
+    {
+        self.generate_chat_with_hooks(req, |_| {}, on_event, is_cancelled)
+    }
+
+    /// Run a complete chat completion request with an additional `on_prefill_done` hook
+    /// reporting exact cache read/creation counts immediately after prompt prefill
+    /// (enables exact Anthropic SSE `message_start` usage telemetry!).
+    pub fn generate_chat_with_hooks<P, F, C>(
+        &self,
+        req: &ChatCompletionRequest,
+        mut on_prefill_done: P,
+        mut on_event: F,
+        is_cancelled: C,
+    ) -> Result<GenerationSummary>
+    where
+        P: FnMut(PrefillReport),
+        F: FnMut(ParsedStreamEvent),
+        C: Fn() -> bool,
+    {
+        struct QueueGuard<'a>(&'a AtomicUsize);
+        impl<'a> Drop for QueueGuard<'a> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let prev_queued = self.queued_requests.fetch_add(1, Ordering::AcqRel);
+        let _queue_guard = QueueGuard(&self.queued_requests);
+        if prev_queued >= MAX_QUEUED_REQUESTS {
+            anyhow::bail!("server busy: {prev_queued} requests already queued (max {MAX_QUEUED_REQUESTS})");
+        }
+
+        let mut g = self.inner.lock();
+        // Prune ghost requests immediately if the HTTP client disconnected while waiting on the GPU lock!
+        if is_cancelled() {
+            anyhow::bail!("client disconnected while queued");
+        }
+        if g.qwen4_model.is_some() {
+            return self.generate_chat_qwen4(&mut g, req, on_prefill_done, on_event, is_cancelled);
+        }
+        let default_effort = g.config.default_reasoning_effort;
+        let prompt_str = render_inkling2_prompt(req, default_effort);
+
+        let tokenizer = g
+            .tokenizer
+            .as_ref()
+            .context("model not loaded — load thinkingmachines/Inkling-2-Mini first")?
+            .clone();
+
+        let encoding = tokenizer
+            .encode(prompt_str.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("tokenizer encode error: {e}"))?;
+        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+        let prompt_len = prompt_ids.len();
+        if prompt_len == 0 {
+            anyhow::bail!("encoded prompt is empty");
+        }
+        let max_ctx_check = g
+            .model
+            .as_ref()
+            .map(|m| m.kv_arena.max_full_tokens)
+            .unwrap_or(g.config.max_context_tokens);
+        if prompt_len + MIN_GENERATION_HEADROOM_TOKENS > max_ctx_check {
+            anyhow::bail!(
+                "context_length_exceeded: prompt has {prompt_len} tokens, maximum context window is {max_ctx_check} tokens"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 3-Tier Exact Hybrid Prefix Cache Lookup (L1 Live -> L2 UMA -> L3 NVMe)
+        // Guarantees 100% bit-exact Full KV + SWA Ring + Short-Conv restoration!
+        // --------------------------------------------------------------------
+        let (swa_window, kv_dim) = {
+            let model = g.model.as_ref().context("Metal model not loaded")?;
+            let tc = &model.files.config.text_config;
+            (tc.sliding_window_size, tc.num_key_value_heads * tc.head_dim)
+        };
+
+        // Detect exact semantic System+Tools boundary (right before first `<|message_user|>`)
+        let sys_boundary = g
+            .tok_msg_user
+            .and_then(|uid| prompt_ids.iter().position(|&t| t == uid))
+            .filter(|&p| p >= 128 && p < prompt_len);
+
+        // Compute L1 match: either exact append (`common_len == live_seq_tokens.len()`, 0ms copy!)
+        // or deepest exact L1 `SwaConvCheckpoint` <= common_len!
+        let common_len = g
+            .live_seq_tokens
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(prompt_len.saturating_sub(1));
+
+        let l1_exact_append = g.config.enable_radix_cache
+            && !g.live_seq_tokens.is_empty()
+            && common_len == g.live_seq_tokens.len();
+
+        let l1_ckpt_idx = if g.config.enable_radix_cache && !l1_exact_append && common_len > 0 {
+            g.live_swa_checkpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.pos <= common_len)
+                .max_by_key(|(_, c)| c.pos)
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        let l1_len = if l1_exact_append {
+            common_len
+        } else if let Some(idx) = l1_ckpt_idx {
+            g.live_swa_checkpoints[idx].pos
+        } else {
+            0
+        };
+
+        // Check L2 Resident UMA Pool & L3 Persistent NVMe SSD index for a deeper match!
+        let l2_match = if g.config.enable_radix_cache {
+            g.cache.match_best_l2(&prompt_ids)
+        } else {
+            None
+        };
+        let l2_len = l2_match.as_ref().map(|s| s.tokens.len()).unwrap_or(0);
+        let l3_avail_len = if g.config.enable_radix_cache {
+            g.cache.best_l3_match_len(&prompt_ids)
+        } else {
+            0
+        };
+
+        // Select winning tier (deepest exact prefix match; tie-break L1 > L2 > L3)
+        enum CachePlan {
+            Miss,
+            L1Append(usize),
+            L1Rewind(usize),
+            L2Restore(Arc<crate::model::FullPrefixSnapshot>),
+            L3Restore,
+        }
+        let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
+            if l1_exact_append {
+                CachePlan::L1Append(l1_len)
+            } else {
+                CachePlan::L1Rewind(l1_ckpt_idx.unwrap())
+            }
+        } else if l2_len >= l3_avail_len && l2_len > 0 {
+            CachePlan::L2Restore(l2_match.unwrap())
+        } else if l3_avail_len > 0 {
+            CachePlan::L3Restore
+        } else {
+            CachePlan::Miss
+        };
+
+        // Before switching away from a valuable live session (1K..64K tok), preserve it in L2 UMA Pool!
+        // Skip >64K snapshots so giant 4+ GiB entries never evict high-reuse System+Tools anchors or spike RAM.
+        let switching_away = matches!(plan, CachePlan::Miss | CachePlan::L2Restore(_) | CachePlan::L3Restore)
+            || matches!(plan, CachePlan::L1Rewind(i) if g.live_seq_tokens.len().saturating_sub(g.live_swa_checkpoints[i].pos) >= 1024);
+        if g.config.enable_radix_cache
+            && switching_away
+            && g.live_seq_tokens.len() >= 1024
+            && g.live_seq_tokens.len() <= MAX_L2_L3_SNAPSHOT_TOKENS
+        {
+            let live_snap = {
+                let model = g.model.as_ref().context("Metal model not loaded")?;
+                let mut s = model.kv_arena.capture_full_snapshot(&g.live_seq_tokens, swa_window, kv_dim);
+                if g.dspark_synced {
+                    s.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_snapshot());
+                }
+                Arc::new(s)
+            };
+            g.cache.insert_l2(live_snap, false);
+        }
+
+        // Execute chosen restore plan
+        let t_restore = Instant::now();
+        let (cached_tokens, hit_tier): (usize, u8) = match plan {
+            CachePlan::L1Append(pos) => {
+                if let Some(dm) = g.dspark_model.as_ref() {
+                    g.dspark_synced = g.dspark_synced && dm.kv_len == pos;
+                }
+                (pos, 1)
+            }
+            CachePlan::L1Rewind(idx) => {
+                let ckpt = g.live_swa_checkpoints[idx].clone();
+                let model = g.model.as_mut().context("Metal model not loaded")?;
+                model.kv_arena.restore_swa_conv(&ckpt, swa_window, kv_dim);
+                if let Some(dm) = g.dspark_model.as_mut() {
+                    if let Some(dkv) = &ckpt.dspark_kv {
+                        dm.restore_snapshot(dkv);
+                        g.dspark_synced = dm.kv_len == ckpt.pos;
+                    } else {
+                        g.dspark_synced = false;
+                    }
+                }
+                let pos = ckpt.pos;
+                g.live_seq_tokens.truncate(pos);
+                g.live_swa_checkpoints.retain(|c| c.pos <= pos);
+                (pos, 1)
+            }
+            CachePlan::L2Restore(snap) => {
+                let ok = {
+                    let model = g.model.as_mut().context("Metal model not loaded")?;
+                    model.kv_arena.restore_full_snapshot(&snap, swa_window)
+                };
+                if ok {
+                    let pos = snap.tokens.len();
+                    if let Some(dm) = g.dspark_model.as_mut() {
+                        if let Some(dkv) = &snap.dspark_kv {
+                            dm.restore_snapshot(dkv);
+                            g.dspark_synced = dm.kv_len == pos;
+                        } else {
+                            g.dspark_synced = false;
+                        }
+                    }
+                    g.live_seq_tokens = snap.tokens.clone();
+                    g.live_swa_checkpoints.clear();
+                    let ckpt = {
+                        let model = g.model.as_ref().context("Metal model not loaded")?;
+                        let mut c = model.kv_arena.capture_swa_conv(swa_window, kv_dim);
+                        if g.dspark_synced {
+                            c.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_swa_only_snapshot());
+                        }
+                        c
+                    };
+                    g.live_swa_checkpoints.push(ckpt);
+                    (pos, 2)
+                } else {
+                    let model = g.model.as_mut().context("Metal model not loaded")?;
+                    model.kv_arena.reset_and_zeroize();
+                    if let Some(dm) = g.dspark_model.as_mut() {
+                        dm.reset();
+                        g.dspark_synced = true;
+                    }
+                    g.live_seq_tokens.clear();
+                    g.live_swa_checkpoints.clear();
+                    (0, 0)
+                }
+            }
+            CachePlan::L3Restore => {
+                if let Some(snap) = g.cache.load_best_l3(&prompt_ids) {
+                    let ok = {
+                        let model = g.model.as_mut().context("Metal model not loaded")?;
+                        model.kv_arena.restore_full_snapshot(&snap, swa_window)
+                    };
+                    if ok {
+                        let pos = snap.tokens.len();
+                        if let Some(dm) = g.dspark_model.as_mut() {
+                            if let Some(dkv) = &snap.dspark_kv {
+                                dm.restore_snapshot(dkv);
+                                g.dspark_synced = dm.kv_len == pos;
+                            } else {
+                                g.dspark_synced = false;
+                            }
+                        }
+                        g.live_seq_tokens = snap.tokens.clone();
+                        g.live_swa_checkpoints.clear();
+                        let ckpt = {
+                            let model = g.model.as_ref().context("Metal model not loaded")?;
+                            let mut c = model.kv_arena.capture_swa_conv(swa_window, kv_dim);
+                            if g.dspark_synced {
+                                c.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_swa_only_snapshot());
+                            }
+                            c
+                        };
+                        g.live_swa_checkpoints.push(ckpt);
+                        (pos, 3)
+                    } else {
+                        let model = g.model.as_mut().context("Metal model not loaded")?;
+                        model.kv_arena.reset_and_zeroize();
+                        if let Some(dm) = g.dspark_model.as_mut() {
+                            dm.reset();
+                            g.dspark_synced = true;
+                        }
+                        g.live_seq_tokens.clear();
+                        g.live_swa_checkpoints.clear();
+                        (0, 0)
+                    }
+                } else {
+                    let model = g.model.as_mut().context("Metal model not loaded")?;
+                    model.kv_arena.reset_and_zeroize();
+                    if let Some(dm) = g.dspark_model.as_mut() {
+                        dm.reset();
+                        g.dspark_synced = true;
+                    }
+                    g.live_seq_tokens.clear();
+                    g.live_swa_checkpoints.clear();
+                    (0, 0)
+                }
+            }
+            CachePlan::Miss => {
+                let model = g.model.as_mut().context("Metal model not loaded")?;
+                model.kv_arena.reset_and_zeroize();
+                if let Some(dm) = g.dspark_model.as_mut() {
+                    dm.reset();
+                    g.dspark_synced = true;
+                }
+                g.live_seq_tokens.clear();
+                g.live_swa_checkpoints.clear();
+                (0, 0)
+            }
+        };
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+        g.cache.record_lookup(hit_tier, cached_tokens);
+
+        let kv_label = match g.config.kv_precision {
+            KvPrecision::Fp16 => "FP16",
+            KvPrecision::Q8_0 => "Q8_0",
+        };
+        let ready_status = format!(
+            "Inkling 2 Mini resident in UMA (DSpark: {}, KV: {kv_label}, MaxCtx: {}K)",
+            if g.dspark.loaded { "loaded" } else { "missing" },
+            g.config.max_context_tokens / 1024
+        );
+
+        g.state = EngineState::Generating;
+        g.active_requests += 1;
+        tracing::info!(
+            prompt_tokens = prompt_len,
+            cached_tokens = cached_tokens,
+            uncached_tokens = prompt_len.saturating_sub(cached_tokens),
+            cache_tier = hit_tier,
+            restore_ms = format_args!("{:.2}", restore_ms),
+            "Starting generation"
+        );
+        g.status_message = format!(
+            "Prefilling 0 / {} tokens (L{} hit: {} tok in {:.1}ms)...",
+            prompt_len.saturating_sub(cached_tokens),
+            hit_tier,
+            cached_tokens,
+            restore_ms
+        );
+        self.publish_telemetry(&g);
+
+        let result: Result<GenerationSummary> = (|| {
+            let t_start = Instant::now();
+
+            // Semantic boundary-aligned chunked prefill!
+            // Stops EXACTLY on `sys_boundary` (System+Tools end) so we pin a 100% exact L1/L2/L3 snapshot!
+            let (chunk_sz, vocab_sz, max_full_tokens) = {
+                let model = g.model.as_ref().context("Metal model not loaded")?;
+                (
+                    model.scratch.max_batch.min(2048),
+                    model.files.config.text_config.unpadded_vocab_size,
+                    model.kv_arena.max_full_tokens,
+                )
+            };
+
+            let uncached_total = prompt_len.saturating_sub(cached_tokens);
+            let mut last_logits = Vec::with_capacity(vocab_sz);
+            let mut prefilled_so_far = 0usize;
+            let mut cur_pos = cached_tokens;
+
+            while cur_pos < prompt_len {
+                if is_cancelled() {
+                    anyhow::bail!("client disconnected during prefill");
+                }
+                // Context-adaptive prefill chunk keeps EVERY single Metal command buffer <= ~2.2s
+                // even at 256K context (prevents macOS GPU Watchdog timeouts, keeps GPUI smooth,
+                // and allows <2s Ctrl+C abort!).
+                let adaptive_chunk = if cur_pos >= 131_072 {
+                    chunk_sz.min(256)
+                } else if cur_pos >= 65_536 {
+                    chunk_sz.min(512)
+                } else if cur_pos >= 32_768 {
+                    chunk_sz.min(1024)
+                } else {
+                    chunk_sz
+                };
+                let mut next_end = (cur_pos + adaptive_chunk).min(prompt_len);
+                // Align chunk end to exact System+Tools boundary if inside this chunk!
+                if let Some(sb) = sys_boundary {
+                    if sb > cur_pos && sb < next_end {
+                        next_end = sb;
+                    }
+                }
+                let chunk = &prompt_ids[cur_pos..next_end];
+                let is_last_chunk = next_end == prompt_len;
+                let mode = if is_last_chunk {
+                    LogitsMode::LastTokenOnly
+                } else {
+                    LogitsMode::None
+                };
+
+                let chunk_start = cur_pos;
+                {
+                    let inner = &mut *g;
+                    let model = inner.model.as_mut().context("Metal model not loaded")?;
+                    let logits = model.forward(chunk, mode)?;
+                    if is_last_chunk {
+                        last_logits.clear();
+                        last_logits.extend_from_slice(&logits[..vocab_sz]);
+                    }
+                    if inner.dspark_synced {
+                        if let Some(dm) = inner.dspark_model.as_mut() {
+                            dm.ingest_context_taps(model, chunk_start, chunk.len(), is_last_chunk);
+                        }
+                    }
+                }
+                g.live_seq_tokens.extend_from_slice(chunk);
+                cur_pos = next_end;
+
+                // Capture exact SWA+Conv checkpoint (+ pinned L2/L3 snapshot!) at System+Tools boundary
+                let hit_sys_boundary = sys_boundary == Some(cur_pos);
+                let hit_periodic_ckpt = cur_pos == prompt_len
+                    || (g.tok_end_message.is_some()
+                        && chunk.last() == g.tok_end_message.as_ref()
+                        && cur_pos >= 1024);
+
+                if g.config.enable_radix_cache && (hit_sys_boundary || hit_periodic_ckpt) {
+                    let ckpt = {
+                        let model = g.model.as_ref().context("Metal model not loaded")?;
+                        let mut c = model.kv_arena.capture_swa_conv(swa_window, kv_dim);
+                        if g.dspark_synced {
+                            c.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_swa_only_snapshot());
+                        }
+                        c
+                    };
+                    g.live_swa_checkpoints.retain(|c| c.pos != ckpt.pos);
+                    g.live_swa_checkpoints.push(ckpt);
+                    // Keep up to MAX_L1_SWA_CHECKPOINTS (~656 MiB max), always preserving sys_boundary!
+                    while g.live_swa_checkpoints.len() > MAX_L1_SWA_CHECKPOINTS {
+                        let drop_idx = if sys_boundary == Some(g.live_swa_checkpoints[0].pos) {
+                            1
+                        } else {
+                            0
+                        };
+                        let mut old = g.live_swa_checkpoints.remove(drop_idx);
+                        old.zeroize();
+                    }
+                }
+
+                if g.config.enable_radix_cache && hit_sys_boundary && cur_pos >= 1024 {
+                    let sys_snap = {
+                        let model = g.model.as_ref().context("Metal model not loaded")?;
+                        let mut s = model.kv_arena.capture_full_snapshot(&g.live_seq_tokens, swa_window, kv_dim);
+                        if g.dspark_synced {
+                            s.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_snapshot());
+                        }
+                        Arc::new(s)
+                    };
+                    g.cache.insert_l2(Arc::clone(&sys_snap), true);
+                    g.cache.persist_l3_async(sys_snap);
+                }
+
+                prefilled_so_far += chunk.len();
+                let elapsed = t_start.elapsed().as_secs_f32();
+                if elapsed > 0.0 {
+                    g.prefill_tok_s = prefilled_so_far as f32 / elapsed;
+                }
+                g.status_message = format!(
+                    "Prefilling {prefilled_so_far} / {uncached_total} tokens ({:.0} tok/s)...",
+                    g.prefill_tok_s
+                );
+                self.publish_telemetry(&g);
+            }
+
+            let ttft = t_start.elapsed();
+            g.last_ttft_ms = (ttft.as_secs_f64() * 1000.0 + restore_ms) as f32;
+            if uncached_total > 0 && ttft.as_secs_f32() > 0.0 {
+                g.prefill_tok_s = uncached_total as f32 / ttft.as_secs_f32();
+            }
+
+            // Persist full prompt snapshot to L2 (and L3 if newly prefilled >= 4096 tokens),
+            // capped at MAX_L2_L3_SNAPSHOT_TOKENS (64K) to protect pinned System+Tools anchors and avoid multi-GiB RAM/SSD spikes.
+            if g.config.enable_radix_cache
+                && prompt_len >= 2048
+                && prompt_len <= MAX_L2_L3_SNAPSHOT_TOKENS
+                && uncached_total >= 1024
+            {
+                let snap = {
+                    let model = g.model.as_ref().context("Metal model not loaded")?;
+                    let mut s = model.kv_arena.capture_full_snapshot(&g.live_seq_tokens, swa_window, kv_dim);
+                    if g.dspark_synced {
+                        s.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_snapshot());
+                    }
+                    Arc::new(s)
+                };
+                g.cache.insert_l2(Arc::clone(&snap), false);
+                if uncached_total >= 4096 {
+                    g.cache.persist_l3_async(snap);
+                }
+            }
+
+            let created_cache_tokens = if g.config.enable_radix_cache && prompt_len >= 1024 {
+                uncached_total
+            } else {
+                0
+            };
+            on_prefill_done(PrefillReport {
+                prompt_tokens: prompt_len,
+                cached_prompt_tokens: cached_tokens,
+                created_cache_tokens,
+            });
+
+            let max_new = req
+                .max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or(4096)
+                .min(max_full_tokens.saturating_sub(prompt_len));
+            let temp = req.temperature.unwrap_or(0.6);
+            let mut rng = match req.seed {
+                Some(s) => rand::rngs::StdRng::seed_from_u64(s),
+                None => rand::rngs::StdRng::from_os_rng(),
+            };
+
+            let mut parser = InklingStreamParser::new();
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "length".to_string();
+            let mut emitted_tool_call = false;
+            let decode_start = Instant::now();
+            let mut next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
+
+            // Adaptive-K Official GPU DSpark Controller:
+            //   - Starts at K=5 (probes coding/JSON/structured vs high-entropy prose).
+            //   - High acceptance (acc >= 4 or ema >= 3.4) -> K=7 (max 65–95+ tok/s!).
+            //   - Medium acceptance (ema >= 2.1)           -> K=5 (or K=4 if ema < 2.5).
+            //   - Low acceptance (high-entropy prose, 2+ low steps) -> B=1 fast path (K=0 @ ~41 tok/s,
+            //     ZERO slowdown!), probing K=4 every 16 tokens to snap back instantly on code/JSON!
+            let mut dspark_k: usize = 5;
+            let mut dspark_ema_acc: f32 = 2.5;
+            let mut low_acc_streak: usize = 0;
+            let mut b1_cooldown: usize = 0;
+            let mut suffix_cooldown: usize = 0;
+
+            'decode: while completion_tokens < max_new {
+                if is_cancelled() {
+                    finish_reason = "cancelled".to_string();
+                    break;
+                }
+
+                // Emit the already-sampled token `next_tok`
+                completion_tokens += 1;
+                g.total_tokens_generated += 1;
+                if next_tok == EOS_TOKEN_ID {
+                    for ev in parser.finish() {
+                        if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                            emitted_tool_call = true;
+                        }
+                        on_event(ev);
+                    }
+                    finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                    break;
+                }
+                if let Ok(piece) = tokenizer.decode(&[next_tok], false) {
+                    let mut saw_end = false;
+                    for ev in parser.push_text(&piece) {
+                        if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                            emitted_tool_call = true;
+                        }
+                        if matches!(ev, ParsedStreamEvent::EndSampling) {
+                            saw_end = true;
+                        }
+                        on_event(ev);
+                    }
+                    if saw_end {
+                        finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                        break;
+                    }
+                }
+                if completion_tokens >= max_new {
+                    break;
+                }
+
+                let rem = max_new - completion_tokens;
+                let use_neural_dspark = g.dspark.enabled
+                    && g.dspark_synced
+                    && g.dspark_model.is_some()
+                    && b1_cooldown == 0
+                    && rem >= 4
+                    && g.live_seq_tokens.len() + 9 < max_full_tokens;
+
+                if use_neural_dspark {
+                    let k_use = dspark_k.min(rem).min(7);
+                    let (outcome, eff_acc, pre_pos) = {
+                        let inner = &mut *g;
+                        let model = inner.model.as_mut().context("Metal model not loaded")?;
+                        let dm = inner.dspark_model.as_mut().expect("dspark_model present");
+                        let proposal = dm.propose_block(model, next_tok, k_use, temp, &mut rng);
+
+                        let pre_pos = model.kv_arena.current_seq_len;
+                        let swa_backup = model.backup_speculative_swa(k_use);
+                        let mut verify_seq = Vec::with_capacity(k_use + 1);
+                        verify_seq.push(next_tok);
+                        verify_seq.extend_from_slice(&proposal.draft_tokens);
+
+                        let all_logits = model.forward(&verify_seq, LogitsMode::All)?;
+                        let target_slices: Vec<&[f32]> = (0..=k_use)
+                            .map(|i| &all_logits[i * vocab_sz..(i + 1) * vocab_sz])
+                            .collect();
+
+                        // 100% lossless verification: exact greedy when T==0, exact norm(max(0, p-q)) when T>0!
+                        let out = if temp <= 1e-6 {
+                            verify_speculative_block(&proposal, &target_slices, 0.0, &mut rng)
+                        } else {
+                            let draft_slices: Vec<&[f32]> =
+                                (0..k_use).map(|s| dm.draft_logits_for_step(s)).collect();
+                            verify_speculative_block_exact(
+                                &proposal,
+                                &target_slices,
+                                Some(&draft_slices),
+                                temp,
+                                &mut rng,
+                            )
+                        };
+
+                        // If an accepted draft token is EOS, stop BEFORE committing EOS (or post-EOS tokens!)
+                        // into `kv_arena` / `dspark` / `live_seq_tokens`, matching B=1 exact state!
+                        let mut eff_acc = out.accepted_draft_count;
+                        if let Some(eos_idx) = out.committed_tokens[..eff_acc]
+                            .iter()
+                            .position(|&t| t == EOS_TOKEN_ID)
+                        {
+                            eff_acc = eos_idx;
+                        }
+                        if eff_acc < k_use {
+                            model.rollback_speculative(&swa_backup, pre_pos, eff_acc, k_use);
+                        }
+                        // Ingest anchor + committed accepted drafts into DSpark append-only context KV + fresh f_rnn!
+                        dm.ingest_context_taps(model, pre_pos, eff_acc + 1, true);
+                        (out, eff_acc, pre_pos)
+                    };
+                    let _ = pre_pos;
+
+                    // Commit anchor + accepted pre-EOS draft tokens to live history
+                    g.live_seq_tokens.push(next_tok);
+                    for &dt in &outcome.committed_tokens[..eff_acc] {
+                        g.live_seq_tokens.push(dt);
+                    }
+                    let acc = outcome.accepted_draft_count;
+                    g.dspark.record_step(acc + 1);
+
+                    // Long-context-aware Adaptive-K controller:
+                    // At >= 64K ctx, B=8/B=1 narrows from 3.1x down to ~2.1x, so lower EMA thresholds keep DSpark accelerating!
+                    let long_ctx = g.live_seq_tokens.len() >= 65_536;
+                    let high_ema = if long_ctx { 2.5 } else { 3.4 };
+                    let med_ema = if long_ctx { 1.4 } else { 2.1 };
+                    dspark_ema_acc = 0.65 * dspark_ema_acc + 0.35 * (acc as f32);
+                    if acc >= 4 || dspark_ema_acc >= high_ema {
+                        dspark_k = 7;
+                        low_acc_streak = 0;
+                    } else if acc >= 2 || dspark_ema_acc >= med_ema {
+                        dspark_k = if dspark_ema_acc >= (med_ema + 0.4) { 5 } else { 4 };
+                        low_acc_streak = 0;
+                    } else {
+                        low_acc_streak += 1;
+                        if low_acc_streak >= 2 || (dspark_k == 4 && acc < 2) {
+                            // High-entropy prose detected -> drop cleanly to B=1 fast path (~41 tok/s),
+                            // then probe K=4 after 16 tokens to immediately catch code/JSON blocks!
+                            b1_cooldown = if low_acc_streak >= 3 { 24 } else { 16 };
+                            dspark_k = 4;
+                        } else {
+                            dspark_k = 4;
+                        }
+                    }
+
+                    // Stream accepted draft tokens immediately
+                    for &dt in &outcome.committed_tokens[..acc] {
+                        completion_tokens += 1;
+                        g.total_tokens_generated += 1;
+                        if dt == EOS_TOKEN_ID {
+                            for ev in parser.finish() {
+                                if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                                    emitted_tool_call = true;
+                                }
+                                on_event(ev);
+                            }
+                            finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                            break 'decode;
+                        }
+                        if let Ok(piece) = tokenizer.decode(&[dt], false) {
+                            let mut saw_end = false;
+                            for ev in parser.push_text(&piece) {
+                                if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                                    emitted_tool_call = true;
+                                }
+                                if matches!(ev, ParsedStreamEvent::EndSampling) {
+                                    saw_end = true;
+                                }
+                                on_event(ev);
+                            }
+                            if saw_end {
+                                finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                                break 'decode;
+                            }
+                        }
+                    }
+
+                    next_tok = *outcome.committed_tokens.last().unwrap();
+                } else {
+                    // Fallback: suffix 4-gram speculation ONLY if neural DSpark is unavailable/unsynced;
+                    // otherwise run pure B=1 fast path (~41 tok/s) while keeping DSpark context KV in lockstep!
+                    let suffix_opt = if g.dspark.enabled
+                        && (!g.dspark_synced || g.dspark_model.is_none())
+                        && suffix_cooldown == 0
+                        && rem >= 3
+                        && g.live_seq_tokens.len() + 5 < max_full_tokens
+                    {
+                        propose_suffix_draft(&g.live_seq_tokens, next_tok, rem.min(3))
+                    } else {
+                        suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                        None
+                    };
+
+                    if let Some(proposal) = suffix_opt {
+                        let k = proposal.draft_tokens.len();
+                        let mut verify_seq = Vec::with_capacity(k + 1);
+                        verify_seq.push(next_tok);
+                        verify_seq.extend_from_slice(&proposal.draft_tokens);
+                        let outcome = {
+                            let model = g.model.as_mut().context("Metal model not loaded")?;
+                            let pre_pos = model.kv_arena.current_seq_len;
+                            let swa_backup = model.backup_speculative_swa(k);
+                            let all_logits = model.forward(&verify_seq, LogitsMode::All)?;
+                            let slices: Vec<&[f32]> = (0..=k)
+                                .map(|i| &all_logits[i * vocab_sz..(i + 1) * vocab_sz])
+                                .collect();
+                            let out = verify_speculative_block(&proposal, &slices, temp, &mut rng);
+                            model.rollback_speculative(&swa_backup, pre_pos, out.accepted_draft_count, k);
+                            out
+                        };
+                        g.live_seq_tokens.push(next_tok);
+                        for &dt in &outcome.committed_tokens[..outcome.accepted_draft_count] {
+                            g.live_seq_tokens.push(dt);
+                        }
+                        g.dspark.record_step(outcome.accepted_draft_count + 1);
+                        if outcome.accepted_draft_count < 2 {
+                            suffix_cooldown = 4;
+                        }
+                        for &dt in &outcome.committed_tokens[..outcome.accepted_draft_count] {
+                            completion_tokens += 1;
+                            g.total_tokens_generated += 1;
+                            if dt == EOS_TOKEN_ID {
+                                for ev in parser.finish() {
+                                    if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                                        emitted_tool_call = true;
+                                    }
+                                    on_event(ev);
+                                }
+                                finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                                break 'decode;
+                            }
+                            if let Ok(piece) = tokenizer.decode(&[dt], false) {
+                                let mut saw_end = false;
+                                for ev in parser.push_text(&piece) {
+                                    if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                                        emitted_tool_call = true;
+                                    }
+                                    if matches!(ev, ParsedStreamEvent::EndSampling) {
+                                        saw_end = true;
+                                    }
+                                    on_event(ev);
+                                }
+                                if saw_end {
+                                    finish_reason = if emitted_tool_call { "tool_calls" } else { "stop" }.to_string();
+                                    break 'decode;
+                                }
+                            }
+                        }
+                        next_tok = *outcome.committed_tokens.last().unwrap();
+                    } else {
+                        let compute_frnn = b1_cooldown <= 1;
+                        b1_cooldown = b1_cooldown.saturating_sub(1);
+                        {
+                            let inner = &mut *g;
+                            let model = inner.model.as_mut().context("Metal model not loaded")?;
+                            let pre_pos = model.kv_arena.current_seq_len;
+                            let logits = model.forward(&[next_tok], LogitsMode::LastTokenOnly)?;
+                            last_logits.clear();
+                            last_logits.extend_from_slice(&logits[..vocab_sz]);
+                            if inner.dspark_synced {
+                                if let Some(dm) = inner.dspark_model.as_mut() {
+                                    dm.ingest_context_taps(model, pre_pos, 1, compute_frnn);
+                                }
+                            }
+                        }
+                        g.live_seq_tokens.push(next_tok);
+                        if g.dspark.enabled && g.dspark.loaded {
+                            g.dspark.record_step(1);
+                        }
+                        next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
+                    }
+                }
+
+                if completion_tokens % 2 == 0 {
+                    let dec_secs = decode_start.elapsed().as_secs_f32();
+                    if dec_secs > 0.0 {
+                        g.decode_tok_s = completion_tokens as f32 / dec_secs;
+                    }
+                    g.status_message = format!(
+                        "Generating ({completion_tokens} tok @ {:.1} tok/s)...",
+                        g.decode_tok_s
+                    );
+                    self.publish_telemetry(&g);
+                }
+            }
+
+            // Save end-of-turn exact SWA+Conv (+ DSpark SWA!) checkpoint so Pi Agent's next turn hits 100% of conversation history!
+            if g.config.enable_radix_cache && !g.live_seq_tokens.is_empty() {
+                if let Some(model) = g.model.as_ref() {
+                    let mut ckpt = model.kv_arena.capture_swa_conv(swa_window, kv_dim);
+                    if g.dspark_synced {
+                        ckpt.dspark_kv = g.dspark_model.as_ref().map(|d| d.capture_swa_only_snapshot());
+                    }
+                    g.live_swa_checkpoints.retain(|c| c.pos != ckpt.pos);
+                    g.live_swa_checkpoints.push(ckpt);
+                    while g.live_swa_checkpoints.len() > MAX_L1_SWA_CHECKPOINTS {
+                        let drop_idx = if sys_boundary == Some(g.live_swa_checkpoints[0].pos) {
+                            1
+                        } else {
+                            0
+                        };
+                        let mut old = g.live_swa_checkpoints.remove(drop_idx);
+                        old.zeroize();
+                    }
+                }
+            }
+
+            let dec_secs = decode_start.elapsed().as_secs_f32();
+            if completion_tokens > 0 && dec_secs > 0.0 {
+                g.decode_tok_s = completion_tokens as f32 / dec_secs;
+            }
+
+            Ok(GenerationSummary {
+                prompt_tokens: prompt_len,
+                cached_prompt_tokens: cached_tokens,
+                created_cache_tokens,
+                completion_tokens,
+                finish_reason,
+                matched_stop_sequence: None,
+            })
+        })();
+
+        g.active_requests = g.active_requests.saturating_sub(1);
+        if result.is_ok() {
+            g.total_requests_served += 1;
+        }
+        g.state = EngineState::Ready;
+        g.status_message = ready_status;
+        self.publish_telemetry(&g);
+
+        result
+    }
+
+    fn generate_chat_qwen4<P, F, C>(
+        &self,
+        g: &mut RuntimeInner,
+        req: &ChatCompletionRequest,
+        mut on_prefill_done: P,
+        mut on_event: F,
+        is_cancelled: C,
+    ) -> Result<GenerationSummary>
+    where
+        P: FnMut(PrefillReport),
+        F: FnMut(ParsedStreamEvent),
+        C: Fn() -> bool,
+    {
+        let default_effort = g.config.default_reasoning_effort;
+        let (prompt_str, thinking_prefilled) = render_qwen4_prompt(req, default_effort);
+        let tokenizer = g
+            .tokenizer
+            .as_ref()
+            .context("Qwen4 tokenizer not loaded")?
+            .clone();
+
+        let encoding = tokenizer
+            .encode(prompt_str.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("Qwen4 tokenizer encode error: {e}"))?;
+        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+        let prompt_len = prompt_ids.len();
+        if prompt_len == 0 {
+            anyhow::bail!("encoded Qwen4 prompt is empty");
+        }
+
+        let (max_ctx, vocab_sz, stop_ids, compress_ratio, gpu_gib, ple_gib) = {
+            let m = g.qwen4_model.as_ref().context("Qwen4 Metal model not loaded")?;
+            (
+                m.state_arena.max_context_tokens,
+                m.files.config.text_config.vocab_size,
+                m.files.config.stop_token_ids.clone(),
+                m.files.config.text_config.indexer_compress_ratio,
+                m.files.gpu_weights_mib() as f32 / 1024.0,
+                m.files.ple_mmap_mib() as f32 / 1024.0,
+            )
+        };
+        if prompt_len + MIN_GENERATION_HEADROOM_TOKENS > max_ctx {
+            anyhow::bail!(
+                "context_length_exceeded: prompt has {prompt_len} tokens, maximum context window is {max_ctx} tokens"
+            );
+        }
+
+        // Detect semantic System+Tools anchor boundary right before first `<|im_start|>user`
+        let tok_im_start = tokenizer.token_to_id("<|im_start|>");
+        let tok_user = tokenizer.token_to_id("user");
+        let sys_boundary = match (tok_im_start, tok_user) {
+            (Some(ims), Some(usr)) => prompt_ids
+                .windows(2)
+                .position(|w| w[0] == ims && w[1] == usr)
+                .filter(|&p| p >= 128 && p < prompt_len),
+            _ => None,
+        };
+
+        // --------------------------------------------------------------------
+        // 3-Tier Exact Qwen4 Prefix Cache Lookup (L1 Live -> L2 UMA -> L3 NVMe)
+        // --------------------------------------------------------------------
+        let common_len = g
+            .live_seq_tokens
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(prompt_len.saturating_sub(1));
+
+        let l1_exact_append = g.config.enable_radix_cache
+            && !g.live_seq_tokens.is_empty()
+            && common_len == g.live_seq_tokens.len();
+
+        let l1_ckpt_idx = if g.config.enable_radix_cache && !l1_exact_append && common_len > 0 {
+            g.qwen4_checkpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.seq_pos <= common_len)
+                .max_by_key(|(_, c)| c.seq_pos)
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        let l1_len = if l1_exact_append {
+            common_len
+        } else if let Some(idx) = l1_ckpt_idx {
+            g.qwen4_checkpoints[idx].seq_pos
+        } else {
+            0
+        };
+
+        let l2_match = if g.config.enable_radix_cache {
+            g.qwen4_cache.match_best_l2(&prompt_ids)
+        } else {
+            None
+        };
+        let l2_len = l2_match.as_ref().map(|s| s.tokens.len()).unwrap_or(0);
+        let l3_avail_len = if g.config.enable_radix_cache {
+            g.qwen4_cache.best_l3_match_len(&prompt_ids)
+        } else {
+            0
+        };
+
+        enum Q4CachePlan {
+            Miss,
+            L1Append(usize),
+            L1Rewind(usize),
+            L2Restore(Arc<Qwen4FullPrefixSnapshot>),
+            L3Restore,
+        }
+        let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
+            if l1_exact_append {
+                Q4CachePlan::L1Append(l1_len)
+            } else {
+                Q4CachePlan::L1Rewind(l1_ckpt_idx.unwrap())
+            }
+        } else if l2_len >= l3_avail_len && l2_len > 0 {
+            Q4CachePlan::L2Restore(l2_match.unwrap())
+        } else if l3_avail_len > 0 {
+            Q4CachePlan::L3Restore
+        } else {
+            Q4CachePlan::Miss
+        };
+
+        // Before switching away from a valuable live session (1K..64K tok), preserve it in L2 UMA Pool!
+        let switching_away = matches!(
+            plan,
+            Q4CachePlan::Miss | Q4CachePlan::L2Restore(_) | Q4CachePlan::L3Restore
+        ) || matches!(
+            plan,
+            Q4CachePlan::L1Rewind(i) if g.live_seq_tokens.len().saturating_sub(g.qwen4_checkpoints[i].seq_pos) >= 1024
+        );
+        if g.config.enable_radix_cache
+            && switching_away
+            && g.live_seq_tokens.len() >= 1024
+            && g.live_seq_tokens.len() <= MAX_L2_L3_SNAPSHOT_TOKENS
+        {
+            if let Some(m) = g.qwen4_model.as_ref() {
+                let snap = Arc::new(
+                    m.state_arena
+                        .capture_full_snapshot(&g.live_seq_tokens, compress_ratio),
+                );
+                g.qwen4_cache.insert_l2(snap, false);
+            }
+        }
+
+        let t_restore = Instant::now();
+        let (cached_tokens, hit_tier): (usize, u8) = match plan {
+            Q4CachePlan::L1Append(pos) => (pos, 1),
+            Q4CachePlan::L1Rewind(idx) => {
+                let ckpt = g.qwen4_checkpoints[idx].clone();
+                let pos = ckpt.seq_pos;
+                let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                m.state_arena.restore_checkpoint(&ckpt);
+                g.live_seq_tokens.truncate(pos);
+                g.qwen4_checkpoints.retain(|c| c.seq_pos <= pos);
+                (pos, 1)
+            }
+            Q4CachePlan::L2Restore(snap) => {
+                let ok = {
+                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                    m.state_arena.restore_full_snapshot(&snap)
+                };
+                if ok {
+                    let pos = snap.tokens.len();
+                    g.live_seq_tokens = snap.tokens.clone();
+                    g.qwen4_checkpoints.clear();
+                    if let Some(m) = g.qwen4_model.as_ref() {
+                        g.qwen4_checkpoints.push(m.state_arena.capture_checkpoint());
+                    }
+                    (pos, 2)
+                } else {
+                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                    m.state_arena.reset();
+                    g.live_seq_tokens.clear();
+                    g.qwen4_checkpoints.clear();
+                    (0, 0)
+                }
+            }
+            Q4CachePlan::L3Restore => {
+                if let Some(snap) = g.qwen4_cache.load_best_l3(&prompt_ids) {
+                    let ok = {
+                        let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                        m.state_arena.restore_full_snapshot(&snap)
+                    };
+                    if ok {
+                        let pos = snap.tokens.len();
+                        g.live_seq_tokens = snap.tokens.clone();
+                        g.qwen4_checkpoints.clear();
+                        if let Some(m) = g.qwen4_model.as_ref() {
+                            g.qwen4_checkpoints.push(m.state_arena.capture_checkpoint());
+                        }
+                        (pos, 3)
+                    } else {
+                        let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                        m.state_arena.reset();
+                        g.live_seq_tokens.clear();
+                        g.qwen4_checkpoints.clear();
+                        (0, 0)
+                    }
+                } else {
+                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                    m.state_arena.reset();
+                    g.live_seq_tokens.clear();
+                    g.qwen4_checkpoints.clear();
+                    (0, 0)
+                }
+            }
+            Q4CachePlan::Miss => {
+                let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                m.state_arena.reset();
+                g.live_seq_tokens.clear();
+                g.qwen4_checkpoints.clear();
+                (0, 0)
+            }
+        };
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+        g.cache.record_lookup(hit_tier, cached_tokens);
+
+        let ready_status = format!(
+            "Qwen4 35B-A3B ready (GPU: {gpu_gib:.1} GiB, MMap PLE: {ple_gib:.1} GiB, QSA+DeltaNet, MaxCtx: {}K)",
+            max_ctx / 1024
+        );
+        g.state = EngineState::Generating;
+        g.active_requests += 1;
+        let uncached_total = prompt_len.saturating_sub(cached_tokens);
+        tracing::info!(
+            model = "qwen4-35b-a3b",
+            prompt_tokens = prompt_len,
+            cached_tokens,
+            hit_tier,
+            uncached_tokens = uncached_total,
+            restore_ms = format_args!("{:.2}", restore_ms),
+            "Starting Qwen4 generation"
+        );
+        g.status_message = format!(
+            "Qwen4 prefilling 0 / {uncached_total} tokens (L{hit_tier} hit: {cached_tokens} tok)..."
+        );
+        self.publish_telemetry(g);
+
+        let result: Result<GenerationSummary> = (|| {
+            let t_start = Instant::now();
+            let mut last_logits = Vec::with_capacity(vocab_sz);
+            let mut cur_pos = cached_tokens;
+            let mut prefilled_so_far = 0usize;
+            let mut sys_anchor_saved = sys_boundary.map(|b| cached_tokens >= b).unwrap_or(true);
+
+            while cur_pos < prompt_len {
+                if is_cancelled() {
+                    anyhow::bail!("client disconnected during Qwen4 prefill");
+                }
+                let mut next_end = (cur_pos + Qwen4MetalModel::max_prefill_chunk()).min(prompt_len);
+                if !sys_anchor_saved {
+                    if let Some(sb) = sys_boundary {
+                        if cur_pos < sb && next_end > sb {
+                            next_end = sb;
+                        }
+                    }
+                }
+                let chunk = &prompt_ids[cur_pos..next_end];
+                let is_last = next_end == prompt_len;
+                let mode = if is_last {
+                    LogitsMode::LastTokenOnly
+                } else {
+                    LogitsMode::None
+                };
+                {
+                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                    let logits = m.forward(chunk, mode)?;
+                    if is_last {
+                        last_logits = logits;
+                    }
+                }
+                g.live_seq_tokens.extend_from_slice(chunk);
+                cur_pos = next_end;
+                prefilled_so_far += chunk.len();
+
+                // Capture & persist System+Tools anchor (L1 + L2 pinned + L3 NVMe!) at exact boundary!
+                if !sys_anchor_saved && sys_boundary == Some(cur_pos) {
+                    sys_anchor_saved = true;
+                    if g.config.enable_radix_cache && cur_pos <= MAX_L2_L3_SNAPSHOT_TOKENS {
+                        if let Some(m) = g.qwen4_model.as_ref() {
+                            let ckpt = m.state_arena.capture_checkpoint();
+                            g.qwen4_checkpoints.retain(|c| c.seq_pos != ckpt.seq_pos);
+                            g.qwen4_checkpoints.push(ckpt);
+                            if cur_pos >= 1024 {
+                                let snap = Arc::new(
+                                    m.state_arena
+                                        .capture_full_snapshot(&g.live_seq_tokens, compress_ratio),
+                                );
+                                g.qwen4_cache.insert_l2(snap.clone(), true);
+                                g.qwen4_cache.persist_l3_async(snap);
+                            }
+                        }
+                    }
+                }
+
+                let elapsed = t_start.elapsed().as_secs_f32();
+                if elapsed > 0.0 {
+                    g.prefill_tok_s = prefilled_so_far as f32 / elapsed;
+                }
+                g.status_message = format!(
+                    "Qwen4 prefilling {prefilled_so_far} / {uncached_total} tokens ({:.0} tok/s)...",
+                    g.prefill_tok_s
+                );
+                self.publish_telemetry(g);
+            }
+
+            // Capture end-of-prompt L1 checkpoint (+ L2/L3 snapshot for long prompts >= 2048 tok!)
+            if g.config.enable_radix_cache && !g.live_seq_tokens.is_empty() {
+                if let Some(m) = g.qwen4_model.as_ref() {
+                    let ckpt = m.state_arena.capture_checkpoint();
+                    g.qwen4_checkpoints.retain(|c| c.seq_pos != ckpt.seq_pos);
+                    g.qwen4_checkpoints.push(ckpt);
+                    while g.qwen4_checkpoints.len() > MAX_QWEN4_L1_CHECKPOINTS {
+                        let drop_idx = if sys_boundary == Some(g.qwen4_checkpoints[0].seq_pos) {
+                            1
+                        } else {
+                            0
+                        };
+                        g.qwen4_checkpoints.remove(drop_idx);
+                    }
+                    if prompt_len >= 2048
+                        && uncached_total >= 512
+                        && prompt_len <= MAX_L2_L3_SNAPSHOT_TOKENS
+                    {
+                        let snap = Arc::new(
+                            m.state_arena
+                                .capture_full_snapshot(&g.live_seq_tokens, compress_ratio),
+                        );
+                        g.qwen4_cache.insert_l2(snap.clone(), false);
+                        if uncached_total >= 1024 {
+                            g.qwen4_cache.persist_l3_async(snap);
+                        }
+                    }
+                }
+            }
+
+            let created_cache_tokens = if g.config.enable_radix_cache && prompt_len >= 1024 {
+                uncached_total
+            } else {
+                0
+            };
+            on_prefill_done(PrefillReport {
+                prompt_tokens: prompt_len,
+                cached_prompt_tokens: cached_tokens,
+                created_cache_tokens,
+            });
+
+            let ttft = t_start.elapsed();
+            g.last_ttft_ms = (ttft.as_secs_f64() * 1000.0 + restore_ms) as f32;
+            if uncached_total > 0 && ttft.as_secs_f32() > 0.0 {
+                g.prefill_tok_s = uncached_total as f32 / ttft.as_secs_f32();
+            }
+
+            let max_new = req
+                .max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or(4096)
+                .min(max_ctx.saturating_sub(prompt_len));
+            let temp = req.temperature.unwrap_or(0.6);
+            let mut rng = match req.seed {
+                Some(s) => rand::rngs::StdRng::seed_from_u64(s),
+                None => rand::rngs::StdRng::from_os_rng(),
+            };
+
+            let stop_seqs: Vec<String> = match &req.stop {
+                Some(StopCondition::Single(s)) if !s.is_empty() => vec![s.clone()],
+                Some(StopCondition::Multiple(v)) => {
+                    v.iter().filter(|s| !s.is_empty()).cloned().collect()
+                }
+                _ => Vec::new(),
+            };
+            let max_stop_len = stop_seqs.iter().map(|s| s.len()).max().unwrap_or(0);
+            let mut stop_holdback = String::new();
+            let mut matched_stop_sequence: Option<String> = None;
+
+            let mut parser = Qwen4StreamParser::new_with_tools(
+                thinking_prefilled,
+                req.tools.as_deref(),
+            );
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "length".to_string();
+            let mut emitted_tool_call = false;
+            let decode_start = Instant::now();
+            let mut next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
+
+            while completion_tokens < max_new {
+                if is_cancelled() {
+                    finish_reason = "cancelled".to_string();
+                    break;
+                }
+                completion_tokens += 1;
+                g.total_tokens_generated += 1;
+
+                if stop_ids.contains(&next_tok) {
+                    if !stop_holdback.is_empty() {
+                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(&mut stop_holdback)));
+                    }
+                    for ev in parser.finish() {
+                        if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                            emitted_tool_call = true;
+                        }
+                        on_event(ev);
+                    }
+                    finish_reason = if emitted_tool_call || parser.saw_tool_call {
+                        "tool_calls"
+                    } else {
+                        "stop"
+                    }
+                    .to_string();
+                    break;
+                }
+
+                if let Ok(piece) = tokenizer.decode(&[next_tok], false) {
+                    let mut saw_end = false;
+                    let mut hit_stop_seq = false;
+                    for ev in parser.push_text(&piece) {
+                        match ev {
+                            ParsedStreamEvent::ContentDelta(txt) if !stop_seqs.is_empty() => {
+                                stop_holdback.push_str(&txt);
+                                let mut best_match: Option<(usize, &str)> = None;
+                                for seq in &stop_seqs {
+                                    if let Some(pos) = stop_holdback.find(seq.as_str()) {
+                                        if best_match.map(|(bp, _)| pos < bp).unwrap_or(true) {
+                                            best_match = Some((pos, seq.as_str()));
+                                        }
+                                    }
+                                }
+                                if let Some((pos, seq)) = best_match {
+                                    let before = stop_holdback[..pos].to_string();
+                                    if !before.is_empty() {
+                                        on_event(ParsedStreamEvent::ContentDelta(before));
+                                    }
+                                    stop_holdback.clear();
+                                    matched_stop_sequence = Some(seq.to_string());
+                                    hit_stop_seq = true;
+                                    break;
+                                }
+                                let keep = max_stop_len.saturating_sub(1);
+                                if stop_holdback.len() > keep {
+                                    let mut split_at = stop_holdback.len() - keep;
+                                    while split_at > 0 && !stop_holdback.is_char_boundary(split_at) {
+                                        split_at -= 1;
+                                    }
+                                    if split_at > 0 {
+                                        let flush: String = stop_holdback.drain(..split_at).collect();
+                                        on_event(ParsedStreamEvent::ContentDelta(flush));
+                                    }
+                                }
+                            }
+                            other => {
+                                if !stop_holdback.is_empty()
+                                    && matches!(
+                                        other,
+                                        ParsedStreamEvent::ToolCall { .. }
+                                            | ParsedStreamEvent::EndSampling
+                                    )
+                                {
+                                    on_event(ParsedStreamEvent::ContentDelta(std::mem::take(
+                                        &mut stop_holdback,
+                                    )));
+                                }
+                                if matches!(other, ParsedStreamEvent::ToolCall { .. }) {
+                                    emitted_tool_call = true;
+                                }
+                                if matches!(other, ParsedStreamEvent::EndSampling) {
+                                    saw_end = true;
+                                }
+                                on_event(other);
+                            }
+                        }
+                    }
+                    if hit_stop_seq {
+                        finish_reason = "stop_sequence".to_string();
+                        break;
+                    }
+                    if saw_end {
+                        finish_reason = if emitted_tool_call || parser.saw_tool_call {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        }
+                        .to_string();
+                        break;
+                    }
+                }
+
+                if completion_tokens >= max_new {
+                    if !stop_holdback.is_empty() {
+                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(&mut stop_holdback)));
+                    }
+                    for ev in parser.finish() {
+                        if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                            emitted_tool_call = true;
+                        }
+                        on_event(ev);
+                    }
+                    if emitted_tool_call || parser.saw_tool_call {
+                        finish_reason = "tool_calls".to_string();
+                    }
+                    break;
+                }
+
+                {
+                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                    last_logits = m.forward(&[next_tok], LogitsMode::LastTokenOnly)?;
+                }
+                g.live_seq_tokens.push(next_tok);
+                next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
+
+                if completion_tokens % 2 == 0 {
+                    let dec_secs = decode_start.elapsed().as_secs_f32();
+                    if dec_secs > 0.0 {
+                        g.decode_tok_s = completion_tokens as f32 / dec_secs;
+                    }
+                    g.status_message = format!(
+                        "Qwen4 generating ({completion_tokens} tok @ {:.1} tok/s)...",
+                        g.decode_tok_s
+                    );
+                    self.publish_telemetry(g);
+                }
+            }
+
+            // Capture end-of-turn checkpoint for instant Pi Agent next-turn reuse
+            if g.config.enable_radix_cache && !g.live_seq_tokens.is_empty() {
+                if let Some(m) = g.qwen4_model.as_ref() {
+                    let ckpt = m.state_arena.capture_checkpoint();
+                    g.qwen4_checkpoints.retain(|c| c.seq_pos != ckpt.seq_pos);
+                    g.qwen4_checkpoints.push(ckpt);
+                    while g.qwen4_checkpoints.len() > MAX_QWEN4_L1_CHECKPOINTS {
+                        g.qwen4_checkpoints.remove(0);
+                    }
+                }
+            }
+
+            let dec_secs = decode_start.elapsed().as_secs_f32();
+            if completion_tokens > 0 && dec_secs > 0.0 {
+                g.decode_tok_s = completion_tokens as f32 / dec_secs;
+            }
+
+            Ok(GenerationSummary {
+                prompt_tokens: prompt_len,
+                cached_prompt_tokens: cached_tokens,
+                created_cache_tokens,
+                completion_tokens,
+                finish_reason,
+                matched_stop_sequence,
+            })
+        })();
+
+        g.active_requests = g.active_requests.saturating_sub(1);
+        if result.is_ok() {
+            g.total_requests_served += 1;
+        }
+        g.state = EngineState::Ready;
+        g.status_message = ready_status;
+        self.publish_telemetry(g);
+
+        result
+    }
+}
