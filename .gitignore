@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.safetensors
+*.gguf
+*.q4kv
+*.q4kv.tmp
+*.gallop-bak-*
+.env
+.env.*
