@@ -312,6 +312,49 @@ pub fn propose_suffix_draft(
     None
 }
 
+/// Multi-length Longest-Match-First Suffix N-gram Drafter for Qwen4 coding/editing/tool-use workloads!
+/// Tries exact 6-gram -> 4-gram -> 3-gram suffix matches (anchor = last emitted token) over up to
+/// 32,768 recent history tokens (< 20 us CPU, 0 VRAM), proposing up to `max_draft` (5) tokens.
+pub fn propose_suffix_draft_adaptive(
+    history: &[u32],
+    anchor: u32,
+    max_draft: usize,
+) -> Option<DraftProposal> {
+    if max_draft == 0 || history.len() < 3 {
+        return None;
+    }
+    let n = history.len();
+    for &ngram in &[6usize, 4usize, 3usize] {
+        let hist_need = ngram - 1;
+        if n < ngram {
+            continue;
+        }
+        let pat_prefix = &history[n - hist_need..n];
+        let end = n.saturating_sub(ngram);
+        let start = end.saturating_sub(32_768);
+        for pos in (start..end).rev() {
+            if history[pos + hist_need] == anchor
+                && &history[pos..pos + hist_need] == pat_prefix
+            {
+                let cap = if ngram >= 4 {
+                    max_draft
+                } else {
+                    max_draft.min(5)
+                };
+                let avail = (n - (pos + ngram)).min(cap);
+                let min_useful = if ngram >= 4 { 2 } else { 3 };
+                if avail >= min_useful {
+                    return Some(DraftProposal {
+                        draft_tokens: history[pos + ngram..pos + ngram + avail].to_vec(),
+                        draft_probs: vec![1.0f32; avail],
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;

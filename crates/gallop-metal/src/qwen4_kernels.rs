@@ -112,7 +112,7 @@ pub fn encode_qwen4_matmul_mlx(
     let is_q8 = w.bits == 8;
     // Prefill hardware tensor-core MMA path (`64x64` for seq_len >= 64 halves weight dequant; `32x64` for 8..63)
     if !is_q8
-        && seq_len >= 8
+        && seq_len >= 12
         && (w.group_size == 64 || w.group_size == 32)
         && (in_dim % 32 == 0)
         && out_dim >= 32
@@ -150,7 +150,12 @@ pub fn encode_qwen4_matmul_mlx(
 
     let use_u4 = !is_q8 && w.group_size == 64 && (in_dim % 64 == 0) && out_dim >= 16;
     if use_u4 {
-        let pso = ctx.pipeline("qwen4_matmul_mlx_q4_u4_2row_f32");
+        let use_batch = (2..=8).contains(&seq_len);
+        let pso = ctx.pipeline(if use_batch {
+            "qwen4_matmul_mlx_q4_u4_batch_f32"
+        } else {
+            "qwen4_matmul_mlx_q4_u4_2row_f32"
+        });
         unsafe {
             enc.setComputePipelineState(pso);
             bind_slice(enc, x, 0);
@@ -163,10 +168,8 @@ pub fn encode_qwen4_matmul_mlx(
             set_u32(enc, seq_len, 7);
             set_u32(enc, (w.weight.offset & 15) as u32, 8);
             let gx = (out_dim as usize).div_ceil(16);
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                sz(gx, seq_len as usize, 1),
-                sz(64, 1, 1),
-            );
+            let gy = if use_batch { 1 } else { seq_len as usize };
+            enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, gy, 1), sz(64, 1, 1));
         }
         return;
     }
@@ -211,7 +214,7 @@ pub fn encode_qwen4_matmul_bf16(
     out_dim: u32,
     seq_len: u32,
 ) {
-    if seq_len >= 8 && (in_dim % 32 == 0) && out_dim >= 32 {
+    if seq_len >= 12 && (in_dim % 32 == 0) && out_dim >= 32 {
         let pso = ctx.pipeline("qwen4_matmul_bf16_mma32x64_f32");
         unsafe {
             enc.setComputePipelineState(pso);
@@ -229,7 +232,12 @@ pub fn encode_qwen4_matmul_bf16(
         return;
     }
 
-    let pso = ctx.pipeline("qwen4_matmul_bf16_f32");
+    let use_batch = (2..=8).contains(&seq_len);
+    let pso = ctx.pipeline(if use_batch {
+        "qwen4_matmul_bf16_batch_f32"
+    } else {
+        "qwen4_matmul_bf16_f32"
+    });
     unsafe {
         enc.setComputePipelineState(pso);
         bind_slice(enc, x, 0);
@@ -239,11 +247,8 @@ pub fn encode_qwen4_matmul_bf16(
         set_u32(enc, out_dim, 4);
         set_u32(enc, seq_len, 5);
         set_u32(enc, (w_bf16.offset & 15) as u32, 6);
-        let gx = (out_dim as usize).div_ceil(2);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            sz(gx, seq_len as usize, 1),
-            sz(64, 1, 1),
-        );
+        let gy = if use_batch { 1 } else { seq_len as usize };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(out_dim as usize, gy, 1), sz(128, 1, 1));
     }
 }
 
@@ -714,6 +719,122 @@ pub fn encode_qwen4_qsa_select_topk_blocks(
     }
 }
 
+#[repr(C)]
+struct QsaPrepAllParams {
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    idx_n_heads: u32,
+    idx_head_dim: u32,
+    rotary_dim: u32,
+    pos: u32,
+    fold_one: u32,
+    rope_theta: f32,
+    eps: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_qsa_prep_all_decode(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    q_gate_in: BufSlice<'_>,
+    q_norm_w: BufSlice<'_>,
+    q_out: BufSlice<'_>,
+    gate_out: BufSlice<'_>,
+    k_in: BufSlice<'_>,
+    v_in: BufSlice<'_>,
+    k_norm_w: BufSlice<'_>,
+    kv_k_cache: BufSlice<'_>,
+    kv_v_cache: BufSlice<'_>,
+    idx_qk: BufSlice<'_>,
+    idx_q_ln_w: BufSlice<'_>,
+    idx_q_out: BufSlice<'_>,
+    idx_raw_k_cache: BufSlice<'_>,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    idx_n_heads: u32,
+    idx_head_dim: u32,
+    rotary_dim: u32,
+    pos: u32,
+    rope_theta: f32,
+    eps: f32,
+    fold_one: bool,
+) {
+    let pso = ctx.pipeline("qwen4_qsa_prep_all_decode");
+    let params = QsaPrepAllParams {
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        idx_n_heads,
+        idx_head_dim,
+        rotary_dim,
+        pos,
+        fold_one: u32::from(fold_one),
+        rope_theta,
+        eps,
+    };
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, q_gate_in, 0);
+        bind_slice(enc, q_norm_w, 1);
+        bind_slice(enc, q_out, 2);
+        bind_slice(enc, gate_out, 3);
+        bind_slice(enc, k_in, 4);
+        bind_slice(enc, v_in, 5);
+        bind_slice(enc, k_norm_w, 6);
+        bind_slice(enc, kv_k_cache, 7);
+        bind_slice(enc, kv_v_cache, 8);
+        bind_slice(enc, idx_qk, 9);
+        bind_slice(enc, idx_q_ln_w, 10);
+        bind_slice(enc, idx_q_out, 11);
+        bind_slice(enc, idx_raw_k_cache, 12);
+        enc.setBytes_length_atIndex(
+            NonNull::from(&params).cast(),
+            std::mem::size_of::<QsaPrepAllParams>(),
+            13,
+        );
+        let gx = (num_heads + num_kv_heads + idx_n_heads + 1) as usize;
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, 1, 1), sz(256, 1, 1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_qsa_attention_dense_splitk_gqa4(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    q_in: BufSlice<'_>,
+    kv_k_cache: BufSlice<'_>,
+    kv_v_cache: BufSlice<'_>,
+    partial_out: BufSlice<'_>,
+    partial_ml: BufSlice<'_>,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    q_pos: u32,
+    num_splits: u32,
+) {
+    let pso = ctx.pipeline("qwen4_qsa_attention_dense_splitk_gqa4");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, q_in, 0);
+        bind_slice(enc, kv_k_cache, 1);
+        bind_slice(enc, kv_v_cache, 2);
+        bind_slice(enc, partial_out, 3);
+        bind_slice(enc, partial_ml, 4);
+        set_u32(enc, num_heads, 5);
+        set_u32(enc, num_kv_heads, 6);
+        set_u32(enc, head_dim, 7);
+        set_u32(enc, q_pos, 8);
+        set_u32(enc, num_splits, 9);
+        let gx = (num_heads as usize).div_ceil(8);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            sz(gx, num_splits as usize, 1),
+            sz(256, 1, 1),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qwen4_qsa_attention_sparse_splitk(
     ctx: &MetalContext,
@@ -748,9 +869,10 @@ pub fn encode_qwen4_qsa_attention_sparse_splitk(
         set_u32(enc, block_topk, 10);
         set_u32(enc, compress_ratio, 11);
         set_u32(enc, num_splits, 12);
+        let gx = (num_heads as usize).div_ceil(8);
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            sz(num_heads as usize, num_splits as usize, 1),
-            sz(128, 1, 1),
+            sz(gx, num_splits as usize, 1),
+            sz(256, 1, 1),
         );
     }
 }
@@ -795,9 +917,12 @@ pub fn encode_qwen4_qsa_attention_dense(
     pos_start: u32,
     seq_len: u32,
 ) {
-    let use_mma = seq_len >= 4 && num_kv_heads > 0 && (num_heads == num_kv_heads * 8) && head_dim == 256;
+    let use_mma = seq_len >= 16 && num_kv_heads > 0 && (num_heads == num_kv_heads * 8) && head_dim == 256;
+    let use_small_batch = !use_mma && (2..=15).contains(&seq_len) && head_dim == 256;
     let pso = ctx.pipeline(if use_mma {
         "qwen4_qsa_attention_dense_gqa8_mma"
+    } else if use_small_batch {
+        "qwen4_qsa_attention_dense_small_batch"
     } else {
         "qwen4_qsa_attention_dense"
     });
@@ -814,9 +939,10 @@ pub fn encode_qwen4_qsa_attention_dense(
         set_u32(enc, pos_start, 8);
         set_u32(enc, seq_len, 9);
         let gx = if use_mma { num_kv_heads as usize } else { num_heads as usize };
+        let tg = if use_small_batch { 32 } else { 128 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             sz(gx, seq_len as usize, 1),
-            sz(128, 1, 1),
+            sz(tg, 1, 1),
         );
     }
 }
@@ -1063,7 +1189,12 @@ pub fn encode_qwen4_hc_down_act_q4(
     use_combine: bool,
     seq_len: u32,
 ) {
-    let pso = ctx.pipeline("qwen4_hc_down_act_q4");
+    let use_batch = (2..=8).contains(&seq_len);
+    let pso = ctx.pipeline(if use_batch {
+        "qwen4_hc_down_act_batch_q4"
+    } else {
+        "qwen4_hc_down_act_q4"
+    });
     let down_dim = lowrank + if use_combine { hc_count } else { 0 };
     unsafe {
         enc.setComputePipelineState(pso);
@@ -1079,11 +1210,15 @@ pub fn encode_qwen4_hc_down_act_q4(
         set_u32(enc, u32::from(use_combine), 9);
         set_u32(enc, seq_len, 10);
         set_u32(enc, (w.weight.offset & 15) as u32, 11);
-        let gx = (down_dim as usize).div_ceil(4);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            sz(gx, seq_len as usize, 1),
-            sz(64, 1, 1),
-        );
+        if use_batch {
+            enc.dispatchThreadgroups_threadsPerThreadgroup(sz(down_dim as usize, 1, 1), sz(128, 1, 1));
+        } else {
+            let gx = (down_dim as usize).div_ceil(2);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                sz(gx, seq_len as usize, 1),
+                sz(128, 1, 1),
+            );
+        }
     }
 }
 
@@ -1100,7 +1235,12 @@ pub fn encode_qwen4_hc_up_mix_q4(
     lowrank: u32,
     seq_len: u32,
 ) {
-    let pso = ctx.pipeline("qwen4_hc_up_mix_q4");
+    let use_batch = (2..=8).contains(&seq_len);
+    let pso = ctx.pipeline(if use_batch {
+        "qwen4_hc_up_mix_batch_q4"
+    } else {
+        "qwen4_hc_up_mix_q4"
+    });
     unsafe {
         enc.setComputePipelineState(pso);
         bind_slice(enc, w_low, 0);
@@ -1114,8 +1254,9 @@ pub fn encode_qwen4_hc_up_mix_q4(
         set_u32(enc, lowrank, 8);
         set_u32(enc, seq_len, 9);
         set_u32(enc, (w.weight.offset & 15) as u32, 10);
-        let gx = (hidden_size as usize).div_ceil(16);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, seq_len as usize, 1), sz(64, 1, 1));
+        let gx = (hidden_size as usize).div_ceil(4);
+        let gy = if use_batch { 1 } else { seq_len as usize };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, gy, 1), sz(64, 1, 1));
     }
 }
 
@@ -1159,8 +1300,14 @@ pub fn encode_qwen4_deltanet_recurrence_decode(
     head_dim: u32,
     eps: f32,
     gate_is_sigmoid: bool,
+    seq_len: u32,
 ) {
-    let pso = ctx.pipeline("qwen4_deltanet_recurrence_decode_f32");
+    let is_single = seq_len == 1;
+    let pso = ctx.pipeline(if is_single {
+        "qwen4_deltanet_recurrence_decode_f32"
+    } else {
+        "qwen4_deltanet_recurrence_small_batch_f32"
+    });
     unsafe {
         enc.setComputePipelineState(pso);
         bind_slice(enc, qkv_conv, 0);
@@ -1177,9 +1324,13 @@ pub fn encode_qwen4_deltanet_recurrence_decode(
         set_u32(enc, head_dim, 11);
         set_f32(enc, eps, 12);
         set_u32(enc, u32::from(gate_is_sigmoid), 13);
+        if !is_single {
+            set_u32(enc, seq_len, 14);
+        }
+        let tg = if is_single { 512 } else { 256 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             sz(num_v_heads as usize, 1, 1),
-            sz(256, 1, 1),
+            sz(tg, 1, 1),
         );
     }
 }
@@ -1288,7 +1439,12 @@ pub fn encode_qwen4_matmul_mlx_q4_fused4(
     in_dim: u32,
     seq_len: u32,
 ) {
-    let pso = ctx.pipeline("qwen4_matmul_mlx_q4_fused4_f32");
+    let use_batch = (2..=8).contains(&seq_len);
+    let pso = ctx.pipeline(if use_batch {
+        "qwen4_matmul_mlx_q4_fused4_batch_f32"
+    } else {
+        "qwen4_matmul_mlx_q4_fused4_f32"
+    });
     let params = Fused4ProjParams {
         in_dim,
         d0,
@@ -1326,10 +1482,8 @@ pub fn encode_qwen4_matmul_mlx_q4_fused4(
             17,
         );
         let total = (d0 + d1 + d2 + d3) as usize;
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            sz(total.div_ceil(16), seq_len as usize, 1),
-            sz(64, 1, 1),
-        );
+        let gy = if use_batch { 1 } else { seq_len as usize };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(total.div_ceil(16), gy, 1), sz(64, 1, 1));
     }
 }
 
@@ -1344,6 +1498,385 @@ struct FusedMoeGateUpParams {
     sh_gate_rem: u32,
     sh_up_rem: u32,
     sh_sgate_rem: u32,
+}
+
+#[repr(C)]
+struct FusedMoeRouterGateUpParams {
+    in_dim: u32,
+    inter_dim: u32,
+    num_experts: u32,
+    top_k: u32,
+    sw_gate_rem: u32,
+    sw_up_rem: u32,
+    sh_gate_rem: u32,
+    sh_up_rem: u32,
+    sh_sgate_rem: u32,
+    gx_inter: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_switch_and_shared_gate_up_silu_from_router_q4(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    x: BufSlice<'_>,
+    router_logits: BufSlice<'_>,
+    sw_gate: MlxAffineWeight<'_>,
+    sw_up: MlxAffineWeight<'_>,
+    sh_gate: MlxAffineWeight<'_>,
+    sh_up: MlxAffineWeight<'_>,
+    sh_sgate: MlxAffineWeight<'_>,
+    moe_inter: BufSlice<'_>,
+    shared_inter: BufSlice<'_>,
+    shared_gate_sig: BufSlice<'_>,
+    topk_ids_out: BufSlice<'_>,
+    topk_weights_out: BufSlice<'_>,
+    in_dim: u32,
+    inter_dim: u32,
+    num_experts: u32,
+    top_k: u32,
+) {
+    let pso = ctx.pipeline("qwen4_switch_and_shared_gate_up_silu_from_router_q4");
+    let gx_inter = inter_dim.div_ceil(8);
+    let params = FusedMoeRouterGateUpParams {
+        in_dim,
+        inter_dim,
+        num_experts,
+        top_k,
+        sw_gate_rem: (sw_gate.weight.offset & 15) as u32,
+        sw_up_rem: (sw_up.weight.offset & 15) as u32,
+        sh_gate_rem: (sh_gate.weight.offset & 15) as u32,
+        sh_up_rem: (sh_up.weight.offset & 15) as u32,
+        sh_sgate_rem: (sh_sgate.weight.offset & 15) as u32,
+        gx_inter,
+    };
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, x, 0);
+        bind_slice(enc, router_logits, 1);
+        bind_slice(enc, BufSlice::at(sw_gate.weight.buf, sw_gate.weight.offset & !15), 2);
+        bind_slice(enc, sw_gate.scales, 3);
+        bind_slice(enc, sw_gate.biases, 4);
+        bind_slice(enc, BufSlice::at(sw_up.weight.buf, sw_up.weight.offset & !15), 5);
+        bind_slice(enc, sw_up.scales, 6);
+        bind_slice(enc, sw_up.biases, 7);
+        bind_slice(enc, BufSlice::at(sh_gate.weight.buf, sh_gate.weight.offset & !15), 8);
+        bind_slice(enc, sh_gate.scales, 9);
+        bind_slice(enc, sh_gate.biases, 10);
+        bind_slice(enc, BufSlice::at(sh_up.weight.buf, sh_up.weight.offset & !15), 11);
+        bind_slice(enc, sh_up.scales, 12);
+        bind_slice(enc, sh_up.biases, 13);
+        bind_slice(enc, BufSlice::at(sh_sgate.weight.buf, sh_sgate.weight.offset & !15), 14);
+        bind_slice(enc, sh_sgate.scales, 15);
+        bind_slice(enc, sh_sgate.biases, 16);
+        bind_slice(enc, moe_inter, 17);
+        bind_slice(enc, shared_inter, 18);
+        bind_slice(enc, shared_gate_sig, 19);
+        bind_slice(enc, topk_ids_out, 20);
+        bind_slice(enc, topk_weights_out, 21);
+        enc.setBytes_length_atIndex(
+            NonNull::from(&params).cast(),
+            std::mem::size_of::<FusedMoeRouterGateUpParams>(),
+            22,
+        );
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            sz(gx_inter as usize + 1, top_k as usize + 1, 1),
+            sz(64, 1, 1),
+        );
+    }
+}
+
+pub fn encode_qwen4_argmax_f32(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    logits: BufSlice<'_>,
+    part_val: BufSlice<'_>,
+    part_id: BufSlice<'_>,
+    part_nan: BufSlice<'_>,
+    out_res: BufSlice<'_>,
+    vocab_size: u32,
+) {
+    let pso1 = ctx.pipeline("qwen4_argmax_stage1_f32");
+    let pso2 = ctx.pipeline("qwen4_argmax_stage2_f32");
+    unsafe {
+        enc.setComputePipelineState(pso1);
+        bind_slice(enc, logits, 0);
+        bind_slice(enc, part_val, 1);
+        bind_slice(enc, part_id, 2);
+        bind_slice(enc, part_nan, 3);
+        set_u32(enc, vocab_size, 4);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(256, 1, 1), sz(256, 1, 1));
+
+        enc.setComputePipelineState(pso2);
+        bind_slice(enc, part_val, 0);
+        bind_slice(enc, part_id, 1);
+        bind_slice(enc, part_nan, 2);
+        bind_slice(enc, out_res, 3);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(1, 1, 1), sz(256, 1, 1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_argmax_batch_f32(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    logits: BufSlice<'_>,
+    part_val: BufSlice<'_>,
+    part_id: BufSlice<'_>,
+    part_nan: BufSlice<'_>,
+    out_res: BufSlice<'_>,
+    vocab_size: u32,
+    seq_len: u32,
+) {
+    let pso1 = ctx.pipeline("qwen4_argmax_stage1_batch_f32");
+    let pso2 = ctx.pipeline("qwen4_argmax_stage2_batch_f32");
+    unsafe {
+        enc.setComputePipelineState(pso1);
+        bind_slice(enc, logits, 0);
+        bind_slice(enc, part_val, 1);
+        bind_slice(enc, part_id, 2);
+        bind_slice(enc, part_nan, 3);
+        set_u32(enc, vocab_size, 4);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(256, seq_len as usize, 1), sz(256, 1, 1));
+
+        enc.setComputePipelineState(pso2);
+        bind_slice(enc, part_val, 0);
+        bind_slice(enc, part_id, 1);
+        bind_slice(enc, part_nan, 2);
+        bind_slice(enc, out_res, 3);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(1, seq_len as usize, 1), sz(256, 1, 1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_deltanet_state_replay(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    qkv_conv: BufSlice<'_>,
+    a_in: BufSlice<'_>,
+    b_in: BufSlice<'_>,
+    a_log_bf16: BufSlice<'_>,
+    dt_bias_bf16: BufSlice<'_>,
+    shadow_state: BufSlice<'_>,
+    state_out: BufSlice<'_>,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    head_dim: u32,
+    seq_len: u32,
+) {
+    let pso = ctx.pipeline("qwen4_deltanet_state_replay_f32");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, qkv_conv, 0);
+        bind_slice(enc, a_in, 1);
+        bind_slice(enc, b_in, 2);
+        bind_slice(enc, a_log_bf16, 3);
+        bind_slice(enc, dt_bias_bf16, 4);
+        bind_slice(enc, shadow_state, 5);
+        bind_slice(enc, state_out, 6);
+        set_u32(enc, num_k_heads, 7);
+        set_u32(enc, num_v_heads, 8);
+        set_u32(enc, head_dim, 9);
+        set_u32(enc, seq_len, 10);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(num_v_heads as usize, 1, 1), sz(256, 1, 1));
+    }
+}
+
+#[repr(C)]
+struct DedupMoeGateUpParams {
+    in_dim: u32,
+    inter_dim: u32,
+    top_k: u32,
+    gate_rem: u32,
+    up_rem: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_switch_moe_dedup_gate_up_silu_q4(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    x: BufSlice<'_>,
+    sorted_tok: BufSlice<'_>,
+    sorted_slot: BufSlice<'_>,
+    tile_meta: BufSlice<'_>,
+    num_tiles: BufSlice<'_>,
+    gate: MlxAffineWeight<'_>,
+    up: MlxAffineWeight<'_>,
+    moe_inter: BufSlice<'_>,
+    in_dim: u32,
+    inter_dim: u32,
+    top_k: u32,
+    max_tiles: u32,
+) {
+    let pso = ctx.pipeline("qwen4_switch_moe_dedup_gate_up_silu_q4");
+    let params = DedupMoeGateUpParams {
+        in_dim,
+        inter_dim,
+        top_k,
+        gate_rem: (gate.weight.offset & 15) as u32,
+        up_rem: (up.weight.offset & 15) as u32,
+    };
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, x, 0);
+        bind_slice(enc, sorted_tok, 1);
+        bind_slice(enc, sorted_slot, 2);
+        bind_slice(enc, tile_meta, 3);
+        bind_slice(enc, num_tiles, 4);
+        bind_slice(enc, BufSlice::at(gate.weight.buf, gate.weight.offset & !15), 5);
+        bind_slice(enc, gate.scales, 6);
+        bind_slice(enc, gate.biases, 7);
+        bind_slice(enc, BufSlice::at(up.weight.buf, up.weight.offset & !15), 8);
+        bind_slice(enc, up.scales, 9);
+        bind_slice(enc, up.biases, 10);
+        bind_slice(enc, moe_inter, 11);
+        enc.setBytes_length_atIndex(
+            NonNull::from(&params).cast(),
+            std::mem::size_of::<DedupMoeGateUpParams>(),
+            12,
+        );
+        let gx = (inter_dim as usize).div_ceil(8);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, max_tiles as usize, 1), sz(64, 1, 1));
+    }
+}
+
+#[repr(C)]
+struct DedupMoeDownParams {
+    inter_dim: u32,
+    out_dim: u32,
+    top_k: u32,
+    down_rem: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_switch_moe_dedup_down_q4(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    moe_inter: BufSlice<'_>,
+    topk_weights: BufSlice<'_>,
+    sorted_tok: BufSlice<'_>,
+    sorted_slot: BufSlice<'_>,
+    tile_meta: BufSlice<'_>,
+    num_tiles: BufSlice<'_>,
+    down: MlxAffineWeight<'_>,
+    moe_down_partials: BufSlice<'_>,
+    inter_dim: u32,
+    out_dim: u32,
+    top_k: u32,
+    max_tiles: u32,
+) {
+    let pso = ctx.pipeline("qwen4_switch_moe_dedup_down_q4");
+    let params = DedupMoeDownParams {
+        inter_dim,
+        out_dim,
+        top_k,
+        down_rem: (down.weight.offset & 15) as u32,
+    };
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, moe_inter, 0);
+        bind_slice(enc, topk_weights, 1);
+        bind_slice(enc, sorted_tok, 2);
+        bind_slice(enc, sorted_slot, 3);
+        bind_slice(enc, tile_meta, 4);
+        bind_slice(enc, num_tiles, 5);
+        bind_slice(enc, BufSlice::at(down.weight.buf, down.weight.offset & !15), 6);
+        bind_slice(enc, down.scales, 7);
+        bind_slice(enc, down.biases, 8);
+        bind_slice(enc, moe_down_partials, 9);
+        enc.setBytes_length_atIndex(
+            NonNull::from(&params).cast(),
+            std::mem::size_of::<DedupMoeDownParams>(),
+            10,
+        );
+        let gx = (out_dim as usize).div_ceil(16);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, max_tiles as usize, 1), sz(64, 1, 1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_shared_gate_up_silu_batch_q4(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    x: BufSlice<'_>,
+    gate: MlxAffineWeight<'_>,
+    up: MlxAffineWeight<'_>,
+    sgate: MlxAffineWeight<'_>,
+    shared_inter: BufSlice<'_>,
+    shared_gate_sig: BufSlice<'_>,
+    in_dim: u32,
+    inter_dim: u32,
+    seq_len: u32,
+) {
+    let pso = ctx.pipeline("qwen4_shared_gate_up_silu_batch_q4");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, x, 0);
+        bind_slice(enc, BufSlice::at(gate.weight.buf, gate.weight.offset & !15), 1);
+        bind_slice(enc, gate.scales, 2);
+        bind_slice(enc, gate.biases, 3);
+        bind_slice(enc, BufSlice::at(up.weight.buf, up.weight.offset & !15), 4);
+        bind_slice(enc, up.scales, 5);
+        bind_slice(enc, up.biases, 6);
+        bind_slice(enc, BufSlice::at(sgate.weight.buf, sgate.weight.offset & !15), 7);
+        bind_slice(enc, sgate.scales, 8);
+        bind_slice(enc, sgate.biases, 9);
+        bind_slice(enc, shared_inter, 10);
+        bind_slice(enc, shared_gate_sig, 11);
+        set_u32(enc, in_dim, 12);
+        set_u32(enc, inter_dim, 13);
+        set_u32(enc, seq_len, 14);
+        set_u32(enc, (gate.weight.offset & 15) as u32, 15);
+        set_u32(enc, (up.weight.offset & 15) as u32, 16);
+        set_u32(enc, (sgate.weight.offset & 15) as u32, 17);
+        let gx = (inter_dim as usize).div_ceil(8) + 1;
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, 1, 1), sz(64, 1, 1));
+    }
+}
+
+pub fn encode_qwen4_moe_reduce_partials_and_shared_f32(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    moe_down_partials: BufSlice<'_>,
+    shared_out: BufSlice<'_>,
+    shared_gate_sig: BufSlice<'_>,
+    branch_out: BufSlice<'_>,
+    hidden_size: u32,
+    top_k: u32,
+    seq_len: u32,
+) {
+    let pso = ctx.pipeline("qwen4_moe_reduce_partials_f32_and_shared");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, moe_down_partials, 0);
+        bind_slice(enc, shared_out, 1);
+        bind_slice(enc, shared_gate_sig, 2);
+        bind_slice(enc, branch_out, 3);
+        set_u32(enc, hidden_size, 4);
+        set_u32(enc, top_k, 5);
+        set_u32(enc, seq_len, 6);
+        let gx = ((hidden_size / 4) as usize).div_ceil(256);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, seq_len as usize, 1), sz(256, 1, 1));
+    }
+}
+
+pub fn encode_qwen4_copy_f32(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    src: BufSlice<'_>,
+    dst: BufSlice<'_>,
+    n_floats: usize,
+) {
+    debug_assert_eq!(n_floats % 4, 0);
+    let n_vec4 = (n_floats / 4) as u32;
+    let pso = ctx.pipeline("qwen4_copy_f32_vec4");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, src, 0);
+        bind_slice(enc, dst, 1);
+        set_u32(enc, n_vec4, 2);
+        let gx = (n_vec4 as usize).div_ceil(256);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, 1, 1), sz(256, 1, 1));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1467,8 +2000,8 @@ pub fn encode_qwen4_switch_and_shared_down_accum_q4(
             std::mem::size_of::<FusedMoeDownParams>(),
             12,
         );
-        let gx = (out_dim as usize).div_ceil(16);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, seq_len as usize, 1), sz(64, 1, 1));
+        let gx = (out_dim as usize).div_ceil(4);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, seq_len as usize, 1), sz(96, 1, 1));
     }
 }
 
