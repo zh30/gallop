@@ -1,0 +1,15 @@
+[package]
+name = "gallop-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gallop-app"
+path = "src/main.rs"
+
+[dependencies]
+gallop-protocol = { path = "../gallop-protocol" }
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+objc2.workspace = true
+serde_json.workspace = true

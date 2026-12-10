@@ -1,0 +1,56 @@
+[package]
+name = "gallop-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gallopd"
+path = "src/main.rs"
+
+[[bin]]
+name = "gallop-bench"
+path = "src/bin/gallop_bench.rs"
+
+[[bin]]
+name = "gallop-cache-bench"
+path = "src/bin/gallop_cache_bench.rs"
+
+[[bin]]
+name = "gallop-prefill-bench"
+path = "src/bin/gallop_prefill_bench.rs"
+
+[[bin]]
+name = "gallop-dspark-bench"
+path = "src/bin/gallop_dspark_bench.rs"
+
+[[bin]]
+name = "gallop-qwen4-bench"
+path = "src/bin/gallop_qwen4_bench.rs"
+
+[[bin]]
+name = "gallop-qwen4-prefill-bench"
+path = "src/bin/gallop_qwen4_prefill_bench.rs"
+
+[[bin]]
+name = "gallop-apply-abliteration"
+path = "src/bin/gallop_apply_abliteration.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dirs.workspace = true
+gallop-engine = { path = "../gallop-engine" }
+gallop-metal = { path = "../gallop-metal" }
+gallop-protocol = { path = "../gallop-protocol" }
+gallop-weights = { path = "../gallop-weights" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
