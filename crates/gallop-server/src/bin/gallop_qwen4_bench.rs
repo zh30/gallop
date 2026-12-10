@@ -2,7 +2,10 @@
 
 use anyhow::Result;
 use clap::Parser;
-use gallop_engine::{render_qwen4_prompt, LogitsMode, Qwen4MetalModel, Qwen4StreamParser, ParsedStreamEvent};
+use gallop_engine::{
+    propose_suffix_draft_adaptive, render_qwen4_prompt, LogitsMode, ParsedStreamEvent,
+    Qwen4MetalModel, Qwen4StreamParser,
+};
 use gallop_metal::MetalContext;
 use gallop_protocol::{ChatCompletionRequest, ChatMessage, MessageContent, ReasoningEffort};
 use gallop_weights::Qwen4ModelFiles;
@@ -27,6 +30,8 @@ struct Cli {
     test_sparse_qsa: bool,
     #[arg(long)]
     profile: bool,
+    #[arg(long)]
+    test_speculative: bool,
 }
 
 fn argmax(logits: &[f32]) -> (u32, f32) {
@@ -109,7 +114,7 @@ fn main() -> Result<()> {
 
     // 1. Prefill
     let t_pf = Instant::now();
-    let mut logits = model.forward(&prompt_ids, LogitsMode::LastTokenOnly)?;
+    let logits = model.forward(&prompt_ids, LogitsMode::LastTokenOnly)?;
     let pf_s = t_pf.elapsed().as_secs_f64();
     let nan_count = logits.iter().filter(|v| !v.is_finite()).count();
     assert_eq!(nan_count, 0, "NaN/Inf detected in prefill logits!");
@@ -161,10 +166,9 @@ fn main() -> Result<()> {
         if gen_count >= cli.max_tokens {
             break;
         }
-        logits = model.forward(&[next_tok], LogitsMode::LastTokenOnly)?;
-        let nans = logits.iter().filter(|v| !v.is_finite()).count();
-        assert_eq!(nans, 0, "NaN/Inf detected at decode step {gen_count}!");
-        next_tok = argmax(&logits).0;
+        let (tok_gpu, _val_gpu, has_nan) = model.forward_decode_argmax_gpu(next_tok)?;
+        assert!(!has_nan, "NaN/Inf detected at decode step {gen_count}!");
+        next_tok = tok_gpu;
     }
     for ev in parser.finish() {
         match ev {
@@ -222,9 +226,9 @@ fn main() -> Result<()> {
         let mut cur = tok0;
         let mut sparse_seq = vec![cur];
         for step in 0..16 {
-            let l = model.forward(&[cur], LogitsMode::LastTokenOnly)?;
-            assert_eq!(l.iter().filter(|v| !v.is_finite()).count(), 0, "NaN in sparse decode {step}");
-            cur = argmax(&l).0;
+            let (tok_next, _, has_nan) = model.forward_decode_argmax_gpu(cur)?;
+            assert!(!has_nan, "NaN in sparse decode {step}");
+            cur = tok_next;
             sparse_seq.push(cur);
         }
         let sd_s = t_sd.elapsed().as_secs_f64();
@@ -239,6 +243,156 @@ fn main() -> Result<()> {
             println!("  [SPARSE @ seq={}] E2E={:.2} ms ({:.1} tok/s) | QSA Core={:.2} ms",
                 ps.seq_pos, ps.total_ms, 1000.0 / ps.total_ms, ps.qsa_core_ms);
         }
+    }
+
+    if cli.test_speculative {
+        println!("\n=== Testing Qwen4 Lossless Speculative Verify + Bit-Exact Rollback ===");
+        let code_prompt = "Below is a Rust function. Reproduce it verbatim with one extra doc comment line at the top:\n```rust\npub fn compute_prefix_match_len(live: &[u32], prompt: &[u32]) -> usize {\n    let limit = prompt.len().saturating_sub(1);\n    live.iter()\n        .zip(prompt.iter())\n        .take_while(|(a, b)| a == b)\n        .count()\n        .min(limit)\n}\n```\nOutput ONLY the updated Rust code block:";
+        let spec_req = ChatCompletionRequest {
+            model: "qwen4-35b-a3b".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text(code_prompt.into())),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            temperature: Some(0.0),
+            top_p: None,
+            max_tokens: Some(96),
+            max_completion_tokens: None,
+            stream: Some(false),
+            stop: None,
+            reasoning_effort: Some(serde_json::json!("off")),
+            seed: Some(42),
+        };
+        let (spec_rendered, _) = render_qwen4_prompt(&spec_req, ReasoningEffort::High);
+        let spec_ids: Vec<u32> = tokenizer
+            .encode(spec_rendered.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+            .get_ids()
+            .to_vec();
+
+        // 1. Reference pure B=1 greedy sequence (64 tokens)
+        model.state_arena.reset();
+        let l0 = model.forward(&spec_ids, LogitsMode::LastTokenOnly)?;
+        let first_tok = argmax(&l0).0;
+        let ckpt_after_pf = model.state_arena.capture_checkpoint();
+        let t_b1 = Instant::now();
+        let mut ref_seq = vec![first_tok];
+        let mut cur = first_tok;
+        for _ in 1..64 {
+            let (nt, _, has_nan) = model.forward_decode_argmax_gpu(cur)?;
+            assert!(!has_nan);
+            ref_seq.push(nt);
+            cur = nt;
+            if stop_ids.contains(&cur) {
+                break;
+            }
+        }
+        let b1_s = t_b1.elapsed().as_secs_f64();
+        println!(
+            "  [REF B=1]  {} tok in {:.3}s => {:.2} tok/s",
+            ref_seq.len(),
+            b1_s,
+            ref_seq.len() as f64 / b1_s
+        );
+
+        // 2. Benchmark raw verify(K=4, 5, 6, 7, 8) + rollback(keep=2)
+        for &k in &[4usize, 5usize, 6usize, 7usize, 8usize] {
+            model.state_arena.restore_checkpoint(&ckpt_after_pf);
+            let probe = &ref_seq[..k.min(ref_seq.len())];
+            let t_v = Instant::now();
+            let (guard, res) = model.forward_verify_argmax_gpu(probe)?;
+            let v_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+            let t_rb = Instant::now();
+            model.rollback_speculative(guard, &probe[..2]);
+            let rb_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+            assert!(res.iter().all(|&(_, _, nan)| !nan));
+            println!(
+                "  [VERIFY B={k}] forward={v_ms:.2} ms ({:.2} ms/tok, max {:.1} tok/s) | rollback(keep=2)={rb_ms:.2} ms",
+                v_ms / k as f64,
+                (k as f64 * 1000.0) / v_ms,
+            );
+        }
+
+        // 3. Full lossless speculative decode loop with `propose_suffix_draft_adaptive` + BIT-EXACT parity check!
+        model.state_arena.restore_checkpoint(&ckpt_after_pf);
+        let mut hist = spec_ids.clone();
+        let mut spec_seq = vec![first_tok];
+        let mut cur_anchor = first_tok;
+        let mut draft_proposed = 0usize;
+        let mut draft_accepted = 0usize;
+        let mut verify_calls = 0usize;
+        let t_spec = Instant::now();
+
+        while spec_seq.len() < ref_seq.len() && !stop_ids.contains(&cur_anchor) {
+            let rem = ref_seq.len() - spec_seq.len();
+            if rem >= 2 {
+                if let Some(prop) = propose_suffix_draft_adaptive(&hist, cur_anchor, 7.min(rem)) {
+                    verify_calls += 1;
+                    let k_draft = prop.draft_tokens.len();
+                    draft_proposed += k_draft;
+                    let mut block = Vec::with_capacity(1 + k_draft);
+                    block.push(cur_anchor);
+                    block.extend_from_slice(&prop.draft_tokens);
+                    let (guard, verified) = model.forward_verify_argmax_gpu(&block)?;
+                    let mut accepted = 0usize;
+                    let mut next_tok = verified[0].0;
+                    for i in 0..k_draft {
+                        let pred = verified[i].0;
+                        if pred == prop.draft_tokens[i] {
+                            accepted += 1;
+                            next_tok = verified[i + 1].0;
+                        } else {
+                            next_tok = pred;
+                            break;
+                        }
+                    }
+                    draft_accepted += accepted;
+                    let keep = 1 + accepted;
+                    model.rollback_speculative(guard, &block[..keep]);
+                    hist.extend_from_slice(&block[..keep]);
+                    for &d_tok in &prop.draft_tokens[..accepted] {
+                        spec_seq.push(d_tok);
+                        if stop_ids.contains(&d_tok) || spec_seq.len() >= ref_seq.len() {
+                            break;
+                        }
+                    }
+                    if spec_seq.len() < ref_seq.len() && !stop_ids.contains(spec_seq.last().unwrap()) {
+                        spec_seq.push(next_tok);
+                        cur_anchor = next_tok;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let (nt, _, has_nan) = model.forward_decode_argmax_gpu(cur_anchor)?;
+            assert!(!has_nan);
+            hist.push(cur_anchor);
+            spec_seq.push(nt);
+            cur_anchor = nt;
+        }
+        let spec_s = t_spec.elapsed().as_secs_f64();
+        let exact_matches = ref_seq.iter().zip(spec_seq.iter()).filter(|(a, b)| a == b).count();
+        println!(
+            "  [SPEC CODE] {} tok in {:.3}s => {:.2} tok/s ({:.2}x vs B=1!) | verify_calls={verify_calls} accepted={draft_accepted}/{draft_proposed} ({:.1}%) | PARITY={exact_matches}/{}",
+            spec_seq.len(),
+            spec_s,
+            spec_seq.len() as f64 / spec_s,
+            b1_s / spec_s,
+            if draft_proposed > 0 { 100.0 * draft_accepted as f64 / draft_proposed as f64 } else { 0.0 },
+            ref_seq.len(),
+        );
+        assert_eq!(
+            ref_seq, spec_seq,
+            "Speculative decode diverged from pure B=1 reference!"
+        );
+        println!("  [SPEC CODE] 100% BIT-EXACT PARITY VERIFIED!");
     }
 
     Ok(())

@@ -9,11 +9,13 @@ use crate::dspark::DsparkMetalModel;
 use crate::model::{Inkling2MetalModel, LogitsMode, SwaConvCheckpoint};
 use crate::qwen4_cache::{compute_qwen4_model_fingerprint, Qwen4PrefixCache};
 use crate::qwen4_chat_protocol::{render_qwen4_prompt, Qwen4StreamParser};
-use crate::qwen4_model::{Qwen4FullPrefixSnapshot, Qwen4MetalModel, Qwen4StateCheckpoint};
+use crate::qwen4_model::{
+    Qwen4FullPrefixSnapshot, Qwen4MetalModel, Qwen4StateCheckpoint, MAX_SPEC_VERIFY,
+};
 use crate::radix_cache::{compute_model_fingerprint_with_precision, TieredPrefixCache};
 use crate::speculator::{
-    propose_suffix_draft, sample_temperature_fast, verify_speculative_block,
-    verify_speculative_block_exact, DsparkTracker,
+    propose_suffix_draft, propose_suffix_draft_adaptive, sample_temperature_fast,
+    verify_speculative_block, verify_speculative_block_exact, DsparkTracker,
 };
 use anyhow::{Context, Result};
 use gallop_metal::MetalContext;
@@ -661,7 +663,7 @@ impl GallopRuntime {
                 let tok_arc = Arc::new(tokenizer.clone());
 
                 let mut g = self.inner.lock();
-                g.dspark = DsparkTracker::new(false, false);
+                g.dspark = DsparkTracker::new(g.config.enable_dspark, false);
                 g.dspark_model = None;
                 g.dspark_synced = false;
                 g.model = None;
@@ -747,7 +749,7 @@ impl GallopRuntime {
                     || g.config.max_context_tokens != cfg.max_context_tokens
                     || g.config.model_dir != cfg.model_dir);
             g.cache.set_enabled(cfg.enable_radix_cache);
-            g.dspark.enabled = cfg.enable_dspark && g.active_architecture == Some(ModelArchitecture::Inkling2Mini);
+            g.dspark.enabled = cfg.enable_dspark;
             g.config = cfg.clone();
             {
                 let mut pf = self.preflight.write();
@@ -2102,34 +2104,46 @@ impl GallopRuntime {
             let decode_start = Instant::now();
             let mut next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
 
-            while completion_tokens < max_new {
-                if is_cancelled() {
-                    finish_reason = "cancelled".to_string();
-                    break;
-                }
-                completion_tokens += 1;
-                g.total_tokens_generated += 1;
+            // Lossless adaptive suffix speculative decoding state (0 VRAM, bit-exact GPU rollback)
+            let spec_enabled = g.config.enable_dspark;
+            let mut spec_consecutive_misses = 0usize;
+            let mut spec_cooldown = 0usize;
+            let mut last_telemetry_tok = 0usize;
 
-                if stop_ids.contains(&next_tok) {
+            // Emit a single committed token through stop_ids / Qwen4StreamParser / stop_seqs.
+            // Returns `true` if generation must terminate immediately (and sets `finish_reason`).
+            let mut emit_committed_token = |tok: u32,
+                                            completion_tokens: &mut usize,
+                                            total_generated: &mut u64,
+                                            finish_reason: &mut String,
+                                            emitted_tool_call: &mut bool,
+                                            matched_stop_sequence: &mut Option<String>|
+             -> bool {
+                *completion_tokens += 1;
+                *total_generated += 1;
+
+                if stop_ids.contains(&tok) {
                     if !stop_holdback.is_empty() {
-                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(&mut stop_holdback)));
+                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(
+                            &mut stop_holdback,
+                        )));
                     }
                     for ev in parser.finish() {
                         if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
-                            emitted_tool_call = true;
+                            *emitted_tool_call = true;
                         }
                         on_event(ev);
                     }
-                    finish_reason = if emitted_tool_call || parser.saw_tool_call {
+                    *finish_reason = if *emitted_tool_call || parser.saw_tool_call {
                         "tool_calls"
                     } else {
                         "stop"
                     }
                     .to_string();
-                    break;
+                    return true;
                 }
 
-                if let Ok(piece) = tokenizer.decode(&[next_tok], false) {
+                if let Ok(piece) = tokenizer.decode(&[tok], false) {
                     let mut saw_end = false;
                     let mut hit_stop_seq = false;
                     for ev in parser.push_text(&piece) {
@@ -2150,18 +2164,20 @@ impl GallopRuntime {
                                         on_event(ParsedStreamEvent::ContentDelta(before));
                                     }
                                     stop_holdback.clear();
-                                    matched_stop_sequence = Some(seq.to_string());
+                                    *matched_stop_sequence = Some(seq.to_string());
                                     hit_stop_seq = true;
                                     break;
                                 }
                                 let keep = max_stop_len.saturating_sub(1);
                                 if stop_holdback.len() > keep {
                                     let mut split_at = stop_holdback.len() - keep;
-                                    while split_at > 0 && !stop_holdback.is_char_boundary(split_at) {
+                                    while split_at > 0 && !stop_holdback.is_char_boundary(split_at)
+                                    {
                                         split_at -= 1;
                                     }
                                     if split_at > 0 {
-                                        let flush: String = stop_holdback.drain(..split_at).collect();
+                                        let flush: String =
+                                            stop_holdback.drain(..split_at).collect();
                                         on_event(ParsedStreamEvent::ContentDelta(flush));
                                     }
                                 }
@@ -2179,7 +2195,7 @@ impl GallopRuntime {
                                     )));
                                 }
                                 if matches!(other, ParsedStreamEvent::ToolCall { .. }) {
-                                    emitted_tool_call = true;
+                                    *emitted_tool_call = true;
                                 }
                                 if matches!(other, ParsedStreamEvent::EndSampling) {
                                     saw_end = true;
@@ -2189,44 +2205,171 @@ impl GallopRuntime {
                         }
                     }
                     if hit_stop_seq {
-                        finish_reason = "stop_sequence".to_string();
-                        break;
+                        *finish_reason = "stop_sequence".to_string();
+                        return true;
                     }
                     if saw_end {
-                        finish_reason = if emitted_tool_call || parser.saw_tool_call {
+                        *finish_reason = if *emitted_tool_call || parser.saw_tool_call {
                             "tool_calls"
                         } else {
                             "stop"
                         }
                         .to_string();
-                        break;
+                        return true;
                     }
                 }
 
-                if completion_tokens >= max_new {
+                if *completion_tokens >= max_new {
                     if !stop_holdback.is_empty() {
-                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(&mut stop_holdback)));
+                        on_event(ParsedStreamEvent::ContentDelta(std::mem::take(
+                            &mut stop_holdback,
+                        )));
                     }
                     for ev in parser.finish() {
                         if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
-                            emitted_tool_call = true;
+                            *emitted_tool_call = true;
                         }
                         on_event(ev);
                     }
-                    if emitted_tool_call || parser.saw_tool_call {
-                        finish_reason = "tool_calls".to_string();
+                    if *emitted_tool_call || parser.saw_tool_call {
+                        *finish_reason = "tool_calls".to_string();
                     }
+                    return true;
+                }
+                false
+            };
+
+            while completion_tokens < max_new {
+                if is_cancelled() {
+                    finish_reason = "cancelled".to_string();
                     break;
                 }
 
-                {
-                    let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
-                    last_logits = m.forward(&[next_tok], LogitsMode::LastTokenOnly)?;
+                if emit_committed_token(
+                    next_tok,
+                    &mut completion_tokens,
+                    &mut g.total_tokens_generated,
+                    &mut finish_reason,
+                    &mut emitted_tool_call,
+                    &mut matched_stop_sequence,
+                ) {
+                    break;
                 }
-                g.live_seq_tokens.push(next_tok);
-                next_tok = sample_temperature_fast(&last_logits, temp, &mut rng);
 
-                if completion_tokens % 2 == 0 {
+                let remaining_budget = max_new.saturating_sub(completion_tokens);
+                let ctx_headroom = max_ctx.saturating_sub(g.live_seq_tokens.len());
+                let spec_prop = if spec_enabled
+                    && spec_cooldown == 0
+                    && remaining_budget >= 3
+                    && ctx_headroom >= 4
+                {
+                    let max_draft = (remaining_budget - 1)
+                        .min(ctx_headroom - 1)
+                        .min(MAX_SPEC_VERIFY - 1);
+                    propose_suffix_draft_adaptive(&g.live_seq_tokens, next_tok, max_draft)
+                } else {
+                    None
+                };
+
+                if let Some(prop) = spec_prop {
+                    let k_draft = prop.draft_tokens.len();
+                    let mut block = Vec::with_capacity(1 + k_draft);
+                    block.push(next_tok);
+                    block.extend_from_slice(&prop.draft_tokens);
+
+                    let (accepted, bonus_or_corr) = {
+                        let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                        if temp <= 1e-5 {
+                            let (guard, verified) = m.forward_verify_argmax_gpu(&block)?;
+                            let mut acc = 0usize;
+                            let mut next = verified[0].0;
+                            for i in 0..k_draft {
+                                let pred = verified[i].0;
+                                if pred == prop.draft_tokens[i] {
+                                    acc += 1;
+                                    next = verified[i + 1].0;
+                                } else {
+                                    next = pred;
+                                    break;
+                                }
+                            }
+                            m.rollback_speculative(guard, &block[..1 + acc]);
+                            (acc, next)
+                        } else {
+                            let (guard, out) = {
+                                let (guard, flat) = m.forward_verify_logits_slice(&block)?;
+                                let mut rows: Vec<&[f32]> = Vec::with_capacity(k_draft + 1);
+                                for i in 0..=k_draft {
+                                    rows.push(&flat[i * vocab_sz..(i + 1) * vocab_sz]);
+                                }
+                                let out = verify_speculative_block(&prop, &rows, temp, &mut rng);
+                                (guard, out)
+                            };
+                            let acc = out.accepted_draft_count;
+                            let next = *out.committed_tokens.last().unwrap();
+                            m.rollback_speculative(guard, &block[..1 + acc]);
+                            (acc, next)
+                        }
+                    };
+
+                    // `m.state_arena` now holds exactly `orig_pos + 1 + accepted` tokens!
+                    g.live_seq_tokens.extend_from_slice(&block[..1 + accepted]);
+                    g.dspark.record_step(1 + accepted);
+
+                    if accepted == 0 {
+                        spec_consecutive_misses += 1;
+                        if spec_consecutive_misses >= 2 {
+                            spec_cooldown = 8;
+                            spec_consecutive_misses = 0;
+                        }
+                    } else {
+                        spec_consecutive_misses = 0;
+                    }
+
+                    // Emit accepted draft tokens through the exact same parser/stop pipeline!
+                    let mut stopped_in_draft = false;
+                    for &d_tok in &prop.draft_tokens[..accepted] {
+                        if is_cancelled() {
+                            finish_reason = "cancelled".to_string();
+                            stopped_in_draft = true;
+                            break;
+                        }
+                        if emit_committed_token(
+                            d_tok,
+                            &mut completion_tokens,
+                            &mut g.total_tokens_generated,
+                            &mut finish_reason,
+                            &mut emitted_tool_call,
+                            &mut matched_stop_sequence,
+                        ) {
+                            stopped_in_draft = true;
+                            break;
+                        }
+                    }
+                    if stopped_in_draft {
+                        break;
+                    }
+                    next_tok = bonus_or_corr;
+                } else {
+                    if spec_cooldown > 0 {
+                        spec_cooldown -= 1;
+                    }
+                    let sampled = {
+                        let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
+                        if temp <= 1e-5 {
+                            let (nt, _, _) = m.forward_decode_argmax_gpu(next_tok)?;
+                            nt
+                        } else {
+                            let logits_slice = m.forward_decode_logits_slice(next_tok)?;
+                            sample_temperature_fast(logits_slice, temp, &mut rng)
+                        }
+                    };
+                    g.live_seq_tokens.push(next_tok);
+                    next_tok = sampled;
+                }
+
+                if completion_tokens.saturating_sub(last_telemetry_tok) >= 2 {
+                    last_telemetry_tok = completion_tokens;
                     let dec_secs = decode_start.elapsed().as_secs_f32();
                     if dec_secs > 0.0 {
                         g.decode_tok_s = completion_tokens as f32 / dec_secs;

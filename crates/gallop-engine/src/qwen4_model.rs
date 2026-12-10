@@ -8,9 +8,10 @@
 use crate::model::LogitsMode;
 use anyhow::{Context, Result};
 use gallop_metal::{
-    encode_qwen4_add_sigmoid_gated, encode_qwen4_deltanet_chunk_wy,
-    encode_qwen4_deltanet_conv1d_step,
-    encode_qwen4_deltanet_recurrence, encode_qwen4_deltanet_recurrence_decode,
+    encode_qwen4_add_sigmoid_gated, encode_qwen4_argmax_batch_f32, encode_qwen4_argmax_f32,
+    encode_qwen4_copy_f32, encode_qwen4_deltanet_chunk_wy,
+    encode_qwen4_deltanet_conv1d_step, encode_qwen4_deltanet_recurrence,
+    encode_qwen4_deltanet_recurrence_decode, encode_qwen4_deltanet_state_replay,
     encode_qwen4_dilated_conv1d_silu, encode_qwen4_embed_hc, encode_qwen4_group_rms_norm,
     encode_qwen4_group_rms_norm_f16, encode_qwen4_hc_activate_down,
     encode_qwen4_hc_down_act_mma32x64_q4, encode_qwen4_hc_down_act_q4,
@@ -20,15 +21,21 @@ use gallop_metal::{
     encode_qwen4_matmul_mlx, encode_qwen4_matmul_mlx_q4_fused4,
     encode_qwen4_matmul_mlx_q4_mma32x64_fused4, encode_qwen4_moe_build_expert_tiles,
     encode_qwen4_moe_build_expert_tiles_bm64, encode_qwen4_moe_reduce_partials_and_shared,
+    encode_qwen4_moe_reduce_partials_and_shared_f32,
     encode_qwen4_moe_topk_softmax, encode_qwen4_ple_gate, encode_qwen4_qsa_attention_dense,
+    encode_qwen4_qsa_attention_dense_splitk_gqa4,
     encode_qwen4_qsa_attention_sparse, encode_qwen4_qsa_attention_sparse_splitk,
     encode_qwen4_qsa_indexer_compress_blocks, encode_qwen4_qsa_indexer_prep,
-    encode_qwen4_qsa_indexer_score_blocks, encode_qwen4_qsa_prep_kv_store,
+    encode_qwen4_qsa_indexer_score_blocks, encode_qwen4_qsa_prep_all_decode,
+    encode_qwen4_qsa_prep_kv_store,
     encode_qwen4_qsa_prep_q_gate, encode_qwen4_qsa_select_topk_blocks,
     encode_qwen4_qsa_splitk_reduce, encode_qwen4_shared_down_gated_add_q4,
+    encode_qwen4_shared_gate_up_silu_batch_q4,
     encode_qwen4_shared_gate_up_silu_mma64x32_q4, encode_qwen4_shared_gate_up_silu_q4,
     encode_qwen4_silu_mul, encode_qwen4_switch_and_shared_down_accum_q4,
-    encode_qwen4_switch_and_shared_gate_up_silu_q4, encode_qwen4_switch_moe_down_accum_q4,
+    encode_qwen4_switch_and_shared_gate_up_silu_from_router_q4,
+    encode_qwen4_switch_and_shared_gate_up_silu_q4, encode_qwen4_switch_moe_dedup_down_q4,
+    encode_qwen4_switch_moe_dedup_gate_up_silu_q4, encode_qwen4_switch_moe_down_accum_q4,
     encode_qwen4_switch_moe_down_grouped_bm64_q4, encode_qwen4_switch_moe_down_grouped_q4,
     encode_qwen4_switch_moe_gate_up_silu_grouped_bm64_q4,
     encode_qwen4_switch_moe_gate_up_silu_grouped_q4, encode_qwen4_switch_moe_gate_up_silu_q4,
@@ -40,6 +47,16 @@ use std::sync::Arc;
 
 const MAX_PREFILL_CHUNK: usize = 2048;
 const QSA_SPLITK_SPLITS: u32 = 16;
+pub const MAX_SPEC_VERIFY: usize = 8;
+
+/// Lightweight CPU metadata returned by `forward_verify_*` so `rollback_speculative` can restore
+/// bit-exact state at `orig_pos + kept_tokens.len()` in ~0.35 ms on GPU (or 0.00 ms if all accepted!).
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4SpecGuard {
+    pub orig_pos: usize,
+    pub orig_ple_prev: [u32; 2],
+    pub verify_len: usize,
+}
 
 #[derive(Clone, Copy)]
 struct TensorRef {
@@ -592,8 +609,27 @@ pub struct Qwen4ScratchBuffers {
     shared_out: MetalBuffer,
     /// `[S, 1]` FP32 shared expert gate scalar
     shared_gate: MetalBuffer,
-    /// `[S, vocab_size]` FP32 logits (for LastOnly we only need 1 * vocab_size; allocated for 1..S)
+    /// `[MAX_SPEC_VERIFY, vocab_size]` FP32 logits (supports single-dispatch B=1..8 LM Head!)
     logits: MetalBuffer,
+    /// `[MAX_SPEC_VERIFY, 256]` FP32 stage-1 GPU argmax partial max values
+    argmax_part_val: MetalBuffer,
+    /// `[MAX_SPEC_VERIFY, 256]` u32 stage-1 GPU argmax partial token IDs
+    argmax_part_id: MetalBuffer,
+    /// `[MAX_SPEC_VERIFY, 256]` u32 stage-1 GPU argmax NaN flags
+    argmax_part_nan: MetalBuffer,
+    /// `[MAX_SPEC_VERIFY, 4]` u32 stage-2 GPU argmax results `[best_id, best_val_bits, has_nan, 0]`
+    argmax_out: MetalBuffer,
+    /// Speculative GPU shadow state buffers for ~0.35 ms bit-exact partial rollback (`K <= 8`)
+    spec_shadow_dn_states: MetalBuffer,
+    spec_shadow_dn_conv: MetalBuffer,
+    spec_shadow_ple_conv: MetalBuffer,
+    spec_ple_in: MetalBuffer,
+    spec_dn_qkv_a: MetalBuffer,
+    spec_dn_qkv_b: MetalBuffer,
+    spec_dn_a: MetalBuffer,
+    spec_dn_b: MetalBuffer,
+    spec_dn_qkv_stride_bytes: usize,
+    spec_dn_ab_stride_bytes: usize,
 }
 
 impl Qwen4ScratchBuffers {
@@ -604,6 +640,19 @@ impl Qwen4ScratchBuffers {
         let hc_dim = tc.hc_count * d; // 8192
         let block_topk = tc.indexer_budget / tc.indexer_compress_ratio.max(1); // 512
         let max_blocks = (max_ctx / tc.indexer_compress_ratio.max(1) + 1).max(1024);
+
+        let num_linear = tc.num_linear_layers().max(1);
+        let conv_dim = 2 * tc.linear_num_key_heads * tc.linear_key_head_dim
+            + tc.linear_num_value_heads * tc.linear_value_head_dim;
+        let dn_state_bytes = num_linear
+            * tc.linear_num_value_heads
+            * tc.linear_key_head_dim
+            * tc.linear_value_head_dim
+            * 4;
+        let dn_conv_bytes = num_linear * (tc.linear_conv_kernel_dim - 1) * conv_dim * 4;
+        let ple_state_bytes = (tc.ple_conv_kernel_size - 1) * tc.ngram_size * hc_dim * 4;
+        let spec_dn_qkv_stride_bytes = MAX_SPEC_VERIFY * conv_dim * 4;
+        let spec_dn_ab_stride_bytes = MAX_SPEC_VERIFY * tc.linear_num_value_heads * 4;
 
         Ok(Self {
             token_ids: ctx.alloc_buffer(s * 4)?,
@@ -658,7 +707,21 @@ impl Qwen4ScratchBuffers {
             moe_down_partials: ctx.alloc_buffer(s * tc.num_experts_per_tok * d * 2)?,
             shared_out: ctx.alloc_buffer(s * d * 4)?,
             shared_gate: ctx.alloc_buffer(s * 4)?,
-            logits: ctx.alloc_buffer(tc.vocab_size * 4)?,
+            logits: ctx.alloc_buffer(MAX_SPEC_VERIFY * tc.vocab_size * 4)?,
+            argmax_part_val: ctx.alloc_buffer(MAX_SPEC_VERIFY * 256 * 4)?,
+            argmax_part_id: ctx.alloc_buffer(MAX_SPEC_VERIFY * 256 * 4)?,
+            argmax_part_nan: ctx.alloc_buffer(MAX_SPEC_VERIFY * 256 * 4)?,
+            argmax_out: ctx.alloc_buffer(MAX_SPEC_VERIFY * 16)?,
+            spec_shadow_dn_states: ctx.alloc_buffer(dn_state_bytes.max(16))?,
+            spec_shadow_dn_conv: ctx.alloc_buffer(dn_conv_bytes.max(16))?,
+            spec_shadow_ple_conv: ctx.alloc_buffer(ple_state_bytes.max(16))?,
+            spec_ple_in: ctx.alloc_buffer(MAX_SPEC_VERIFY * hc_dim * 4)?,
+            spec_dn_qkv_a: ctx.alloc_buffer(num_linear * spec_dn_qkv_stride_bytes)?,
+            spec_dn_qkv_b: ctx.alloc_buffer(num_linear * spec_dn_qkv_stride_bytes)?,
+            spec_dn_a: ctx.alloc_buffer(num_linear * spec_dn_ab_stride_bytes)?,
+            spec_dn_b: ctx.alloc_buffer(num_linear * spec_dn_ab_stride_bytes)?,
+            spec_dn_qkv_stride_bytes,
+            spec_dn_ab_stride_bytes,
         })
     }
 
@@ -709,6 +772,14 @@ impl Qwen4ScratchBuffers {
             + self.shared_out.len
             + self.shared_gate.len
             + self.logits.len
+            + self.spec_shadow_dn_states.len
+            + self.spec_shadow_dn_conv.len
+            + self.spec_shadow_ple_conv.len
+            + self.spec_ple_in.len
+            + self.spec_dn_qkv_a.len
+            + self.spec_dn_qkv_b.len
+            + self.spec_dn_a.len
+            + self.spec_dn_b.len
     }
 }
 
@@ -965,7 +1036,202 @@ impl Qwen4MetalModel {
         Ok(out_logits)
     }
 
+    /// Zero-copy B=1 decode with GPU-side Argmax + NaN detection!
+    /// Eliminates the `1 MB` logits `Vec<f32>` allocation/memcpy AND 248K-element CPU argmax scan.
+    /// Returns `(best_token_id, best_logit, has_nan_or_inf)`.
+    pub fn forward_decode_argmax_gpu(&mut self, token: u32) -> Result<(u32, f32, bool)> {
+        self.forward_chunk_impl(&[token], LogitsMode::LastTokenOnly, true, false, false)?;
+        let res = self.scratch.argmax_out.as_slice::<u32>();
+        Ok((res[0], f32::from_bits(res[1]), res[2] != 0))
+    }
+
+    /// Zero-copy B=1 decode returning a borrowed `&[f32]` slice directly into unified GPU logits!
+    /// Eliminates the `1 MB` `Vec<f32>` allocation + memcpy for temperature/top-p sampling.
+    pub fn forward_decode_logits_slice(&mut self, token: u32) -> Result<&[f32]> {
+        let vocab = self.files.config.text_config.vocab_size;
+        self.forward_chunk_impl(&[token], LogitsMode::LastTokenOnly, false, false, false)?;
+        Ok(&self.scratch.logits.as_slice::<f32>()[..vocab])
+    }
+
+    /// Batched `B = 2..=8` speculative verification with GPU-side batched Argmax (`~0.04 ms`,
+    /// reading back only `K * 16` bytes!) and automatic GPU shadow snapshot for bit-exact rollback.
+    pub fn forward_verify_argmax_gpu(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Qwen4SpecGuard, Vec<(u32, f32, bool)>)> {
+        let k = tokens.len();
+        anyhow::ensure!(
+            (2..=MAX_SPEC_VERIFY).contains(&k),
+            "forward_verify_argmax_gpu expects 2..={MAX_SPEC_VERIFY} tokens, got {k}"
+        );
+        let guard = Qwen4SpecGuard {
+            orig_pos: self.state_arena.seq_pos,
+            orig_ple_prev: self.state_arena.ple_prev_tokens,
+            verify_len: k,
+        };
+        self.forward_chunk_impl(tokens, LogitsMode::All, true, false, true)?;
+        let raw = self.scratch.argmax_out.as_slice::<u32>();
+        let mut out = Vec::with_capacity(k);
+        for t in 0..k {
+            out.push((raw[t * 4], f32::from_bits(raw[t * 4 + 1]), raw[t * 4 + 2] != 0));
+        }
+        Ok((guard, out))
+    }
+
+    /// Batched `B = 2..=8` speculative verification returning a zero-copy borrowed `&[f32]` slice
+    /// of shape `[K, vocab_size]` for lossless rejection sampling (`temperature > 0`), with GPU shadow snapshot.
+    pub fn forward_verify_logits_slice(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Qwen4SpecGuard, &[f32])> {
+        let k = tokens.len();
+        anyhow::ensure!(
+            (2..=MAX_SPEC_VERIFY).contains(&k),
+            "forward_verify_logits_slice expects 2..={MAX_SPEC_VERIFY} tokens, got {k}"
+        );
+        let vocab = self.files.config.text_config.vocab_size;
+        let guard = Qwen4SpecGuard {
+            orig_pos: self.state_arena.seq_pos,
+            orig_ple_prev: self.state_arena.ple_prev_tokens,
+            verify_len: k,
+        };
+        self.forward_chunk_impl(tokens, LogitsMode::All, false, false, true)?;
+        Ok((guard, &self.scratch.logits.as_slice::<f32>()[..k * vocab]))
+    }
+
+    /// Sub-millisecond (~0.35 ms) bit-exact GPU speculative rollback to `guard.orig_pos + kept_tokens.len()`.
+    /// - When `kept_tokens.len() == guard.verify_len` (all draft tokens accepted): **0.00 ms no-op!**
+    /// - When `kept_tokens.len() < guard.verify_len` (partial accept): replays ONLY `kept_tokens.len()`
+    ///   DeltaNet & Conv1d steps on GPU directly from shadow buffers (zero full-model replay!).
+    pub fn rollback_speculative(&mut self, guard: Qwen4SpecGuard, kept_tokens: &[u32]) {
+        let keep = kept_tokens.len();
+        debug_assert!(keep >= 1 && keep <= guard.verify_len);
+        if keep == guard.verify_len {
+            return;
+        }
+        let tc = &self.files.config.text_config;
+        let hc_dim = (tc.hc_count * tc.hidden_size) as u32;
+        let ple_state_len = ((tc.ple_conv_kernel_size - 1) * tc.ngram_size) as u32;
+        let conv_dim = (2 * tc.linear_num_key_heads * tc.linear_key_head_dim
+            + tc.linear_num_value_heads * tc.linear_value_head_dim) as u32;
+        let conv_state_len = (tc.linear_conv_kernel_dim - 1) as u32;
+        let nk = tc.linear_num_key_heads as u32;
+        let nv = tc.linear_num_value_heads as u32;
+        let head_dim = tc.linear_key_head_dim as u32;
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = cb.computeCommandEncoder().expect("rollback computeCommandEncoder");
+
+        // 1. Restore PLE conv state and advance by `keep` steps
+        if !self.files.ple_tables.is_empty() {
+            encode_qwen4_copy_f32(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.spec_shadow_ple_conv),
+                BufSlice::whole(&self.state_arena.ple_conv_state),
+                self.state_arena.ple_conv_state.len / 4,
+            );
+            encode_qwen4_update_conv_state(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.state_arena.ple_conv_state),
+                BufSlice::whole(&self.scratch.spec_ple_in),
+                hc_dim,
+                ple_state_len,
+                keep as u32,
+            );
+        }
+
+        // 2. Restore DeltaNet conv states + replay `keep` steps for all 30 DeltaNet layers directly from shadow!
+        encode_qwen4_copy_f32(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&self.scratch.spec_shadow_dn_conv),
+            BufSlice::whole(&self.state_arena.deltanet_conv_states),
+            self.state_arena.deltanet_conv_states.len / 4,
+        );
+        for layer in &self.layers {
+            if let AttnBranchWeights::Linear { linear_slot, w } = &layer.attn {
+                let conv_dst = BufSlice::at(
+                    &self.state_arena.deltanet_conv_states,
+                    linear_slot * self.state_arena.deltanet_conv_stride_bytes,
+                );
+                let qkv_a_src = BufSlice::at(
+                    &self.scratch.spec_dn_qkv_a,
+                    linear_slot * self.scratch.spec_dn_qkv_stride_bytes,
+                );
+                let qkv_b_src = BufSlice::at(
+                    &self.scratch.spec_dn_qkv_b,
+                    linear_slot * self.scratch.spec_dn_qkv_stride_bytes,
+                );
+                let dn_a_src = BufSlice::at(
+                    &self.scratch.spec_dn_a,
+                    linear_slot * self.scratch.spec_dn_ab_stride_bytes,
+                );
+                let dn_b_src = BufSlice::at(
+                    &self.scratch.spec_dn_b,
+                    linear_slot * self.scratch.spec_dn_ab_stride_bytes,
+                );
+                let shadow_state = BufSlice::at(
+                    &self.scratch.spec_shadow_dn_states,
+                    linear_slot * self.state_arena.deltanet_state_stride_bytes,
+                );
+                let dst_state = BufSlice::at(
+                    &self.state_arena.deltanet_states,
+                    linear_slot * self.state_arena.deltanet_state_stride_bytes,
+                );
+                encode_qwen4_update_conv_state(
+                    &self.ctx,
+                    &enc,
+                    conv_dst,
+                    qkv_a_src,
+                    conv_dim,
+                    conv_state_len,
+                    keep as u32,
+                );
+                encode_qwen4_deltanet_state_replay(
+                    &self.ctx,
+                    &enc,
+                    qkv_b_src,
+                    dn_a_src,
+                    dn_b_src,
+                    self.t_slice(w.a_log),
+                    self.t_slice(w.dt_bias),
+                    shadow_state,
+                    dst_state,
+                    nk,
+                    nv,
+                    head_dim,
+                    keep as u32,
+                );
+            }
+        }
+
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        // 3. Restore exact seq_pos & PLE prev tokens (KV cache & indexer are append-only!)
+        self.state_arena.seq_pos = guard.orig_pos + keep;
+        let mut prev = guard.orig_ple_prev;
+        for &t in kept_tokens {
+            prev = [prev[1], t];
+        }
+        self.state_arena.ple_prev_tokens = prev;
+    }
+
     fn forward_chunk(&mut self, chunk: &[u32], logits_mode: LogitsMode) -> Result<Vec<f32>> {
+        self.forward_chunk_impl(chunk, logits_mode, false, true, false)
+    }
+
+    fn forward_chunk_impl(
+        &mut self,
+        chunk: &[u32],
+        logits_mode: LogitsMode,
+        gpu_argmax: bool,
+        copy_logits_vec: bool,
+        save_spec_rollback: bool,
+    ) -> Result<Vec<f32>> {
         let s = chunk.len();
         let pos_start = self.state_arena.seq_pos;
         if pos_start + s > self.state_arena.max_context_tokens {
@@ -1011,6 +1277,33 @@ impl Qwen4MetalModel {
         // Open primary Metal command buffer
         let mut cb = self.ctx.new_command_buffer();
         let mut enc = cb.computeCommandEncoder().expect("computeCommandEncoder");
+
+        // Snapshot mutable recurrent/conv states on GPU before speculative verification (`~0.30 ms`)!
+        if save_spec_rollback {
+            encode_qwen4_copy_f32(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.state_arena.deltanet_states),
+                BufSlice::whole(&self.scratch.spec_shadow_dn_states),
+                self.state_arena.deltanet_states.len / 4,
+            );
+            encode_qwen4_copy_f32(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.state_arena.deltanet_conv_states),
+                BufSlice::whole(&self.scratch.spec_shadow_dn_conv),
+                self.state_arena.deltanet_conv_states.len / 4,
+            );
+            if !self.files.ple_tables.is_empty() {
+                encode_qwen4_copy_f32(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.state_arena.ple_conv_state),
+                    BufSlice::whole(&self.scratch.spec_shadow_ple_conv),
+                    self.state_arena.ple_conv_state.len / 4,
+                );
+            }
+        }
 
         // 3. Embed tokens & broadcast to 4 Hyper-Connection streams: `hyper [S, 8192]`
         encode_qwen4_embed_hc(
@@ -1089,12 +1382,17 @@ impl Qwen4MetalModel {
                     hc_count,
                     s as u32,
                 );
+                let ple_conv_in = if save_spec_rollback {
+                    BufSlice::whole(&self.scratch.spec_ple_in)
+                } else {
+                    BufSlice::whole(&self.scratch.ple_buf_b)
+                };
                 encode_qwen4_group_rms_norm(
                     &self.ctx,
                     &enc,
                     BufSlice::whole(&self.scratch.hc_up),
                     self.t_slice(ple.norm_conv),
-                    BufSlice::whole(&self.scratch.ple_buf_b), // conv_input
+                    ple_conv_in, // conv_input (directly into spec_ple_in when save_spec_rollback!)
                     d,
                     hc_count,
                     eps,
@@ -1105,7 +1403,7 @@ impl Qwen4MetalModel {
                 encode_qwen4_dilated_conv1d_silu(
                     &self.ctx,
                     &enc,
-                    BufSlice::whole(&self.scratch.ple_buf_b),
+                    ple_conv_in,
                     BufSlice::whole(&self.state_arena.ple_conv_state),
                     self.t_slice(ple.conv1d_w),
                     BufSlice::whole(&self.scratch.hc_up),
@@ -1121,7 +1419,7 @@ impl Qwen4MetalModel {
                     &self.ctx,
                     &enc,
                     BufSlice::whole(&self.state_arena.ple_conv_state),
-                    BufSlice::whole(&self.scratch.ple_buf_b),
+                    ple_conv_in,
                     hc_dim,
                     ple_state_len,
                     s as u32,
@@ -1146,6 +1444,41 @@ impl Qwen4MetalModel {
                         (tc.linear_num_value_heads * tc.linear_value_head_dim) as u32;
                     let nv = tc.linear_num_value_heads as u32;
 
+                    // Zero-copy speculative direct-write: write qkv_a/qkv_b/dn_a/dn_b straight into
+                    // per-layer rollback buffers during speculative verification (-120 copy dispatches!).
+                    let qkv_a_buf = if save_spec_rollback {
+                        BufSlice::at(
+                            &self.scratch.spec_dn_qkv_a,
+                            linear_slot * self.scratch.spec_dn_qkv_stride_bytes,
+                        )
+                    } else {
+                        BufSlice::whole(&self.scratch.qkv_a)
+                    };
+                    let qkv_b_buf = if save_spec_rollback {
+                        BufSlice::at(
+                            &self.scratch.spec_dn_qkv_b,
+                            linear_slot * self.scratch.spec_dn_qkv_stride_bytes,
+                        )
+                    } else {
+                        BufSlice::whole(&self.scratch.qkv_b)
+                    };
+                    let dn_a_buf = if save_spec_rollback {
+                        BufSlice::at(
+                            &self.scratch.spec_dn_a,
+                            linear_slot * self.scratch.spec_dn_ab_stride_bytes,
+                        )
+                    } else {
+                        BufSlice::whole(&self.scratch.dn_a)
+                    };
+                    let dn_b_buf = if save_spec_rollback {
+                        BufSlice::at(
+                            &self.scratch.spec_dn_b,
+                            linear_slot * self.scratch.spec_dn_ab_stride_bytes,
+                        )
+                    } else {
+                        BufSlice::whole(&self.scratch.dn_b)
+                    };
+
                     let can_fused4_q4 = w.in_proj_qkv.bits == 4
                         && w.in_proj_z.bits == 4
                         && w.in_proj_a.bits == 4
@@ -1153,7 +1486,7 @@ impl Qwen4MetalModel {
                         && w.in_proj_qkv.group_size == w.in_proj_z.group_size
                         && w.in_proj_qkv.group_size == w.in_proj_a.group_size
                         && w.in_proj_qkv.group_size == w.in_proj_b.group_size;
-                    if s < 8
+                    if s <= MAX_SPEC_VERIFY
                         && can_fused4_q4
                         && w.in_proj_qkv.group_size == 64
                         && (d % 64 == 0)
@@ -1166,21 +1499,21 @@ impl Qwen4MetalModel {
                             &enc,
                             BufSlice::whole(&self.scratch.x_mixed),
                             self.mlx_weight(w.in_proj_qkv),
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             conv_dim,
                             self.mlx_weight(w.in_proj_z),
                             BufSlice::whole(&self.scratch.buf_4k_a),
                             value_dim,
                             self.mlx_weight(w.in_proj_a),
-                            BufSlice::whole(&self.scratch.dn_a),
+                            dn_a_buf,
                             nv,
                             self.mlx_weight(w.in_proj_b),
-                            BufSlice::whole(&self.scratch.dn_b),
+                            dn_b_buf,
                             nv,
                             d,
                             s as u32,
                         );
-                    } else if s >= 8
+                    } else if s > MAX_SPEC_VERIFY
                         && can_fused4_q4
                         && (w.in_proj_qkv.group_size == 64 || w.in_proj_qkv.group_size == 32)
                         && (d % 32 == 0)
@@ -1190,16 +1523,16 @@ impl Qwen4MetalModel {
                             &enc,
                             BufSlice::whole(&self.scratch.x_mixed),
                             self.mlx_weight(w.in_proj_qkv),
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             conv_dim,
                             self.mlx_weight(w.in_proj_z),
                             BufSlice::whole(&self.scratch.buf_4k_a),
                             value_dim,
                             self.mlx_weight(w.in_proj_a),
-                            BufSlice::whole(&self.scratch.dn_a),
+                            dn_a_buf,
                             nv,
                             self.mlx_weight(w.in_proj_b),
-                            BufSlice::whole(&self.scratch.dn_b),
+                            dn_b_buf,
                             nv,
                             d,
                             s as u32,
@@ -1210,7 +1543,7 @@ impl Qwen4MetalModel {
                             &enc,
                             BufSlice::whole(&self.scratch.x_mixed),
                             self.mlx_weight(w.in_proj_qkv),
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             d,
                             conv_dim,
                             s as u32,
@@ -1230,7 +1563,7 @@ impl Qwen4MetalModel {
                             &enc,
                             BufSlice::whole(&self.scratch.x_mixed),
                             self.mlx_weight(w.in_proj_a),
-                            BufSlice::whole(&self.scratch.dn_a),
+                            dn_a_buf,
                             d,
                             nv,
                             s as u32,
@@ -1240,7 +1573,7 @@ impl Qwen4MetalModel {
                             &enc,
                             BufSlice::whole(&self.scratch.x_mixed),
                             self.mlx_weight(w.in_proj_b),
-                            BufSlice::whole(&self.scratch.dn_b),
+                            dn_b_buf,
                             d,
                             nv,
                             s as u32,
@@ -1259,18 +1592,18 @@ impl Qwen4MetalModel {
                         encode_qwen4_deltanet_conv1d_step(
                             &self.ctx,
                             &enc,
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             conv_state_slice,
                             self.t_slice(w.conv1d_w),
-                            BufSlice::whole(&self.scratch.qkv_b),
+                            qkv_b_buf,
                             conv_dim,
                         );
                         encode_qwen4_deltanet_recurrence_decode(
                             &self.ctx,
                             &enc,
-                            BufSlice::whole(&self.scratch.qkv_b),
-                            BufSlice::whole(&self.scratch.dn_a),
-                            BufSlice::whole(&self.scratch.dn_b),
+                            qkv_b_buf,
+                            dn_a_buf,
+                            dn_b_buf,
                             BufSlice::whole(&self.scratch.buf_4k_a),
                             self.t_slice(w.a_log),
                             self.t_slice(w.dt_bias),
@@ -1282,16 +1615,17 @@ impl Qwen4MetalModel {
                             tc.linear_key_head_dim as u32,
                             eps,
                             gate_is_sigmoid,
+                            1,
                         );
                     } else {
                         encode_qwen4_dilated_conv1d_silu(
                             &self.ctx,
                             &enc,
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             conv_state_slice,
                             self.t_slice(w.conv1d_w),
-                            BufSlice::whole(&self.scratch.qkv_a),
-                            BufSlice::whole(&self.scratch.qkv_b),
+                            qkv_a_buf,
+                            qkv_b_buf,
                             conv_dim,
                             tc.linear_conv_kernel_dim as u32,
                             1,
@@ -1302,7 +1636,7 @@ impl Qwen4MetalModel {
                             &self.ctx,
                             &enc,
                             conv_state_slice,
-                            BufSlice::whole(&self.scratch.qkv_a),
+                            qkv_a_buf,
                             conv_dim,
                             (tc.linear_conv_kernel_dim - 1) as u32,
                             s as u32,
@@ -1314,9 +1648,9 @@ impl Qwen4MetalModel {
                             encode_qwen4_deltanet_chunk_wy(
                                 &self.ctx,
                                 &enc,
-                                BufSlice::whole(&self.scratch.qkv_b),
-                                BufSlice::whole(&self.scratch.dn_a),
-                                BufSlice::whole(&self.scratch.dn_b),
+                                qkv_b_buf,
+                                dn_a_buf,
+                                dn_b_buf,
                                 BufSlice::whole(&self.scratch.buf_4k_a),
                                 self.t_slice(w.a_log),
                                 self.t_slice(w.dt_bias),
@@ -1337,13 +1671,36 @@ impl Qwen4MetalModel {
                                 eps,
                                 gate_is_sigmoid,
                             );
+                        } else if s <= MAX_SPEC_VERIFY
+                            && tc.linear_key_head_dim == 128
+                            && tc.linear_value_head_dim == 128
+                        {
+                            encode_qwen4_deltanet_recurrence_decode(
+                                &self.ctx,
+                                &enc,
+                                qkv_b_buf,
+                                dn_a_buf,
+                                dn_b_buf,
+                                BufSlice::whole(&self.scratch.buf_4k_a),
+                                self.t_slice(w.a_log),
+                                self.t_slice(w.dt_bias),
+                                self.t_slice(w.norm_w),
+                                dn_state_slice,
+                                BufSlice::whole(&self.scratch.buf_4k_b),
+                                tc.linear_num_key_heads as u32,
+                                nv,
+                                tc.linear_key_head_dim as u32,
+                                eps,
+                                gate_is_sigmoid,
+                                s as u32,
+                            );
                         } else {
                             encode_qwen4_deltanet_recurrence(
                                 &self.ctx,
                                 &enc,
-                                BufSlice::whole(&self.scratch.qkv_b),
-                                BufSlice::whole(&self.scratch.dn_a),
-                                BufSlice::whole(&self.scratch.dn_b),
+                                qkv_b_buf,
+                                dn_a_buf,
+                                dn_b_buf,
                                 BufSlice::whole(&self.scratch.buf_4k_a),
                                 self.t_slice(w.a_log),
                                 self.t_slice(w.dt_bias),
@@ -1385,7 +1742,7 @@ impl Qwen4MetalModel {
                         && w.q_proj.group_size == w.k_proj.group_size
                         && w.q_proj.group_size == w.v_proj.group_size
                         && w.q_proj.group_size == w.indexer_qk_proj.group_size;
-                    if s < 8
+                    if s <= MAX_SPEC_VERIFY
                         && can_fused4_q4
                         && w.q_proj.group_size == 64
                         && (d % 64 == 0)
@@ -1412,7 +1769,7 @@ impl Qwen4MetalModel {
                             d,
                             s as u32,
                         );
-                    } else if s >= 8
+                    } else if s > MAX_SPEC_VERIFY
                         && can_fused4_q4
                         && (w.q_proj.group_size == 64 || w.q_proj.group_size == 32)
                         && (d % 32 == 0)
@@ -1496,56 +1853,86 @@ impl Qwen4MetalModel {
                         full_slot * self.state_arena.idx_block_k_stride_bytes,
                     );
 
-                    encode_qwen4_qsa_prep_q_gate(
-                        &self.ctx,
-                        &enc,
-                        BufSlice::whole(&self.scratch.qkv_a),
-                        self.t_slice(w.q_norm),
-                        BufSlice::whole(&self.scratch.buf_4k_a), // q_out
-                        BufSlice::whole(&self.scratch.buf_4k_b), // gate_out
-                        tc.num_attention_heads as u32,
-                        tc.head_dim as u32,
-                        rotary_dim,
-                        pos_start as u32,
-                        rope_theta,
-                        eps,
-                        fold_one,
-                        s as u32,
-                    );
-                    encode_qwen4_qsa_prep_kv_store(
-                        &self.ctx,
-                        &enc,
-                        BufSlice::whole(&self.scratch.buf_512_a),
-                        BufSlice::whole(&self.scratch.buf_512_b),
-                        self.t_slice(w.k_norm),
-                        kv_k_slice,
-                        kv_v_slice,
-                        tc.num_key_value_heads as u32,
-                        tc.head_dim as u32,
-                        rotary_dim,
-                        pos_start as u32,
-                        rope_theta,
-                        eps,
-                        fold_one,
-                        s as u32,
-                    );
-                    // Always maintain raw_k & compressed block_k so transitioning past 2048 tokens is seamless!
-                    encode_qwen4_qsa_indexer_prep(
-                        &self.ctx,
-                        &enc,
-                        BufSlice::whole(&self.scratch.idx_qk),
-                        self.t_slice(w.indexer_q_ln),
-                        BufSlice::whole(&self.scratch.idx_q),
-                        idx_raw_k_slice,
-                        tc.indexer_n_heads as u32,
-                        tc.indexer_head_dim as u32,
-                        rotary_dim,
-                        pos_start as u32,
-                        rope_theta,
-                        eps,
-                        fold_one,
-                        s as u32,
-                    );
+                    if s == 1 && tc.head_dim == 256 && tc.indexer_head_dim == 128 {
+                        encode_qwen4_qsa_prep_all_decode(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::whole(&self.scratch.qkv_a),
+                            self.t_slice(w.q_norm),
+                            BufSlice::whole(&self.scratch.buf_4k_a),
+                            BufSlice::whole(&self.scratch.buf_4k_b),
+                            BufSlice::whole(&self.scratch.buf_512_a),
+                            BufSlice::whole(&self.scratch.buf_512_b),
+                            self.t_slice(w.k_norm),
+                            kv_k_slice,
+                            kv_v_slice,
+                            BufSlice::whole(&self.scratch.idx_qk),
+                            self.t_slice(w.indexer_q_ln),
+                            BufSlice::whole(&self.scratch.idx_q),
+                            idx_raw_k_slice,
+                            tc.num_attention_heads as u32,
+                            tc.num_key_value_heads as u32,
+                            tc.head_dim as u32,
+                            tc.indexer_n_heads as u32,
+                            tc.indexer_head_dim as u32,
+                            rotary_dim,
+                            pos_start as u32,
+                            rope_theta,
+                            eps,
+                            fold_one,
+                        );
+                    } else {
+                        encode_qwen4_qsa_prep_q_gate(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::whole(&self.scratch.qkv_a),
+                            self.t_slice(w.q_norm),
+                            BufSlice::whole(&self.scratch.buf_4k_a), // q_out
+                            BufSlice::whole(&self.scratch.buf_4k_b), // gate_out
+                            tc.num_attention_heads as u32,
+                            tc.head_dim as u32,
+                            rotary_dim,
+                            pos_start as u32,
+                            rope_theta,
+                            eps,
+                            fold_one,
+                            s as u32,
+                        );
+                        encode_qwen4_qsa_prep_kv_store(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::whole(&self.scratch.buf_512_a),
+                            BufSlice::whole(&self.scratch.buf_512_b),
+                            self.t_slice(w.k_norm),
+                            kv_k_slice,
+                            kv_v_slice,
+                            tc.num_key_value_heads as u32,
+                            tc.head_dim as u32,
+                            rotary_dim,
+                            pos_start as u32,
+                            rope_theta,
+                            eps,
+                            fold_one,
+                            s as u32,
+                        );
+                        // Always maintain raw_k & compressed block_k so transitioning past 2048 tokens is seamless!
+                        encode_qwen4_qsa_indexer_prep(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::whole(&self.scratch.idx_qk),
+                            self.t_slice(w.indexer_q_ln),
+                            BufSlice::whole(&self.scratch.idx_q),
+                            idx_raw_k_slice,
+                            tc.indexer_n_heads as u32,
+                            tc.indexer_head_dim as u32,
+                            rotary_dim,
+                            pos_start as u32,
+                            rope_theta,
+                            eps,
+                            fold_one,
+                            s as u32,
+                        );
+                    }
                     if num_new_blocks > 0 {
                         encode_qwen4_qsa_indexer_compress_blocks(
                             &self.ctx,
@@ -1566,20 +1953,49 @@ impl Qwen4MetalModel {
 
                     if !use_sparse_qsa {
                         // Exact dense causal QSA (kv_len <= 2048 -> 100% identical to sparse QSA, zero sync!)
-                        encode_qwen4_qsa_attention_dense(
-                            &self.ctx,
-                            &enc,
-                            BufSlice::whole(&self.scratch.buf_4k_a),
-                            BufSlice::whole(&self.scratch.buf_4k_b),
-                            kv_k_slice,
-                            kv_v_slice,
-                            BufSlice::whole(&self.scratch.buf_4k_c),
-                            tc.num_attention_heads as u32,
-                            tc.num_key_value_heads as u32,
-                            tc.head_dim as u32,
-                            pos_start as u32,
-                            s as u32,
-                        );
+                        if s == 1 && tc.head_dim == 256 && tc.num_attention_heads % 4 == 0 {
+                            let dense_splits = if kv_len_after >= 512 { 16u32 } else { 8u32 };
+                            encode_qwen4_qsa_attention_dense_splitk_gqa4(
+                                &self.ctx,
+                                &enc,
+                                BufSlice::whole(&self.scratch.buf_4k_a),
+                                kv_k_slice,
+                                kv_v_slice,
+                                BufSlice::whole(&self.scratch.qsa_splitk_out),
+                                BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                                tc.num_attention_heads as u32,
+                                tc.num_key_value_heads as u32,
+                                tc.head_dim as u32,
+                                pos_start as u32,
+                                dense_splits,
+                            );
+                            encode_qwen4_qsa_splitk_reduce(
+                                &self.ctx,
+                                &enc,
+                                BufSlice::whole(&self.scratch.qsa_splitk_out),
+                                BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                                BufSlice::whole(&self.scratch.buf_4k_b),
+                                BufSlice::whole(&self.scratch.buf_4k_c),
+                                tc.num_attention_heads as u32,
+                                tc.head_dim as u32,
+                                dense_splits,
+                            );
+                        } else {
+                            encode_qwen4_qsa_attention_dense(
+                                &self.ctx,
+                                &enc,
+                                BufSlice::whole(&self.scratch.buf_4k_a),
+                                BufSlice::whole(&self.scratch.buf_4k_b),
+                                kv_k_slice,
+                                kv_v_slice,
+                                BufSlice::whole(&self.scratch.buf_4k_c),
+                                tc.num_attention_heads as u32,
+                                tc.num_key_value_heads as u32,
+                                tc.head_dim as u32,
+                                pos_start as u32,
+                                s as u32,
+                            );
+                        }
                     } else {
                         // Pure-GPU Sparse QSA (kv_len > 2048): zero CPU syncs!
                         // 1) Score all blocks on GPU -> 2) Radix Top-512 block selection on GPU -> 3) Split-K (B=1) or sparse gather attention!
@@ -1726,6 +2142,22 @@ impl Qwen4MetalModel {
             let moe_inter = tc.moe_intermediate_size as u32;
             let shared_inter = tc.shared_expert_intermediate_size as u32;
 
+            let can_fuse_moe_and_shared = s <= MAX_SPEC_VERIFY
+                && moe_inter == shared_inter
+                && mlp.switch_gate.bits == 4
+                && mlp.switch_up.bits == 4
+                && mlp.switch_down.bits == 4
+                && mlp.shared_gate_proj.bits == 4
+                && mlp.shared_up_proj.bits == 4
+                && mlp.shared_down_proj.bits == 4
+                && mlp.shared_expert_gate.bits == 4
+                && mlp.switch_gate.group_size == 64
+                && mlp.shared_gate_proj.group_size == 64
+                && (d % 64 == 0)
+                && (moe_inter % 64 == 0);
+            let can_fuse_router_topk_into_moe =
+                s == 1 && can_fuse_moe_and_shared && num_experts <= 256 && top_k <= 16;
+
             match mlp.router_gate {
                 RouterGateWeight::Bf16(w) => {
                     encode_qwen4_matmul_bf16(
@@ -1752,17 +2184,19 @@ impl Qwen4MetalModel {
                     );
                 }
             }
-            encode_qwen4_moe_topk_softmax(
-                &self.ctx,
-                &enc,
-                BufSlice::whole(&self.scratch.router_logits),
-                BufSlice::whole(&self.scratch.topk_ids),
-                BufSlice::whole(&self.scratch.topk_weights),
-                num_experts,
-                top_k,
-                s as u32,
-            );
-            let can_grouped_prefill_moe = s >= 8
+            if !can_fuse_router_topk_into_moe {
+                encode_qwen4_moe_topk_softmax(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.router_logits),
+                    BufSlice::whole(&self.scratch.topk_ids),
+                    BufSlice::whole(&self.scratch.topk_weights),
+                    num_experts,
+                    top_k,
+                    s as u32,
+                );
+            }
+            let can_grouped_prefill_moe = s > MAX_SPEC_VERIFY
                 && mlp.switch_gate.bits == 4
                 && mlp.switch_up.bits == 4
                 && mlp.switch_down.bits == 4
@@ -1770,19 +2204,9 @@ impl Qwen4MetalModel {
                 && (d % 32 == 0)
                 && (moe_inter % 32 == 0)
                 && num_experts <= 256;
-            let can_fuse_moe_and_shared = s < 8
-                && moe_inter == shared_inter
-                && mlp.switch_gate.bits == 4
-                && mlp.switch_up.bits == 4
-                && mlp.switch_down.bits == 4
-                && mlp.shared_gate_proj.bits == 4
-                && mlp.shared_up_proj.bits == 4
-                && mlp.shared_down_proj.bits == 4
-                && mlp.shared_expert_gate.bits == 4
-                && mlp.switch_gate.group_size == 64
-                && mlp.shared_gate_proj.group_size == 64
-                && (d % 64 == 0)
-                && (moe_inter % 64 == 0);
+            // Note: 2-dispatch `can_fuse_moe_and_shared` outperformed 6-dispatch `can_dedup_spec_moe`
+            // on B=4..6 by ~6 ms (160 fewer serial dispatch barriers!). Keep `can_dedup_spec_moe = false`.
+            let can_dedup_spec_moe = false;
             if can_grouped_prefill_moe {
                 // Grouped Switch-MoE Prefill: BM=64 for s>=1024 (halves weight loads!), BM=32 for s<1024!
                 let total_items = (s as u32) * top_k;
@@ -1914,25 +2338,131 @@ impl Qwen4MetalModel {
                     top_k,
                     s as u32,
                 );
-            } else if can_fuse_moe_and_shared {
-                encode_qwen4_switch_and_shared_gate_up_silu_q4(
+            } else if can_dedup_spec_moe {
+                // Deduplicated Weight-Sharing Switch-MoE + Shared Expert for B=2..=7 speculative verify!
+                // Reads each unique Switch expert ONCE & Shared Expert ONCE across all s tokens!
+                let total_items = (s as u32) * top_k;
+                let max_tiles = total_items.min(num_experts);
+                encode_qwen4_moe_build_expert_tiles(
                     &self.ctx,
                     &enc,
-                    BufSlice::whole(&self.scratch.x_mixed),
                     BufSlice::whole(&self.scratch.topk_ids),
-                    self.mlx_weight(mlp.switch_gate),
-                    self.mlx_weight(mlp.switch_up),
-                    self.mlx_weight(mlp.shared_gate_proj),
-                    self.mlx_weight(mlp.shared_up_proj),
-                    self.mlx_weight(mlp.shared_expert_gate),
-                    BufSlice::whole(&self.scratch.moe_inter),
-                    BufSlice::whole(&self.scratch.buf_512_a),
-                    BufSlice::whole(&self.scratch.shared_gate),
-                    d,
-                    moe_inter,
+                    BufSlice::whole(&self.scratch.moe_sorted_tok),
+                    BufSlice::whole(&self.scratch.moe_sorted_slot),
+                    BufSlice::whole(&self.scratch.moe_tile_meta),
+                    BufSlice::whole(&self.scratch.moe_num_tiles),
+                    num_experts,
                     top_k,
                     s as u32,
                 );
+                encode_qwen4_switch_moe_dedup_gate_up_silu_q4(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.x_mixed),
+                    BufSlice::whole(&self.scratch.moe_sorted_tok),
+                    BufSlice::whole(&self.scratch.moe_sorted_slot),
+                    BufSlice::whole(&self.scratch.moe_tile_meta),
+                    BufSlice::whole(&self.scratch.moe_num_tiles),
+                    self.mlx_weight(mlp.switch_gate),
+                    self.mlx_weight(mlp.switch_up),
+                    BufSlice::whole(&self.scratch.moe_inter),
+                    d,
+                    moe_inter,
+                    top_k,
+                    max_tiles,
+                );
+                encode_qwen4_switch_moe_dedup_down_q4(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.moe_inter),
+                    BufSlice::whole(&self.scratch.topk_weights),
+                    BufSlice::whole(&self.scratch.moe_sorted_tok),
+                    BufSlice::whole(&self.scratch.moe_sorted_slot),
+                    BufSlice::whole(&self.scratch.moe_tile_meta),
+                    BufSlice::whole(&self.scratch.moe_num_tiles),
+                    self.mlx_weight(mlp.switch_down),
+                    BufSlice::whole(&self.scratch.moe_down_partials),
+                    moe_inter,
+                    d,
+                    top_k,
+                    max_tiles,
+                );
+                encode_qwen4_shared_gate_up_silu_batch_q4(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.x_mixed),
+                    self.mlx_weight(mlp.shared_gate_proj),
+                    self.mlx_weight(mlp.shared_up_proj),
+                    self.mlx_weight(mlp.shared_expert_gate),
+                    BufSlice::whole(&self.scratch.buf_512_a),
+                    BufSlice::whole(&self.scratch.shared_gate),
+                    d,
+                    shared_inter,
+                    s as u32,
+                );
+                encode_qwen4_matmul_mlx(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.buf_512_a),
+                    self.mlx_weight(mlp.shared_down_proj),
+                    BufSlice::whole(&self.scratch.shared_out),
+                    shared_inter,
+                    d,
+                    s as u32,
+                );
+                encode_qwen4_moe_reduce_partials_and_shared_f32(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.moe_down_partials),
+                    BufSlice::whole(&self.scratch.shared_out),
+                    BufSlice::whole(&self.scratch.shared_gate),
+                    BufSlice::whole(&self.scratch.branch_out),
+                    d,
+                    top_k,
+                    s as u32,
+                );
+            } else if can_fuse_moe_and_shared {
+                if can_fuse_router_topk_into_moe {
+                    encode_qwen4_switch_and_shared_gate_up_silu_from_router_q4(
+                        &self.ctx,
+                        &enc,
+                        BufSlice::whole(&self.scratch.x_mixed),
+                        BufSlice::whole(&self.scratch.router_logits),
+                        self.mlx_weight(mlp.switch_gate),
+                        self.mlx_weight(mlp.switch_up),
+                        self.mlx_weight(mlp.shared_gate_proj),
+                        self.mlx_weight(mlp.shared_up_proj),
+                        self.mlx_weight(mlp.shared_expert_gate),
+                        BufSlice::whole(&self.scratch.moe_inter),
+                        BufSlice::whole(&self.scratch.buf_512_a),
+                        BufSlice::whole(&self.scratch.shared_gate),
+                        BufSlice::whole(&self.scratch.topk_ids),
+                        BufSlice::whole(&self.scratch.topk_weights),
+                        d,
+                        moe_inter,
+                        num_experts,
+                        top_k,
+                    );
+                } else {
+                    encode_qwen4_switch_and_shared_gate_up_silu_q4(
+                        &self.ctx,
+                        &enc,
+                        BufSlice::whole(&self.scratch.x_mixed),
+                        BufSlice::whole(&self.scratch.topk_ids),
+                        self.mlx_weight(mlp.switch_gate),
+                        self.mlx_weight(mlp.switch_up),
+                        self.mlx_weight(mlp.shared_gate_proj),
+                        self.mlx_weight(mlp.shared_up_proj),
+                        self.mlx_weight(mlp.shared_expert_gate),
+                        BufSlice::whole(&self.scratch.moe_inter),
+                        BufSlice::whole(&self.scratch.buf_512_a),
+                        BufSlice::whole(&self.scratch.shared_gate),
+                        d,
+                        moe_inter,
+                        top_k,
+                        s as u32,
+                    );
+                }
                 encode_qwen4_switch_and_shared_down_accum_q4(
                     &self.ctx,
                     &enc,
@@ -2062,6 +2592,15 @@ impl Qwen4MetalModel {
                     s as u32,
                 );
             }
+
+            // 2-CB Pipelined Execution for B=1..=8 decode/verify: commit Layers 0..7 early so GPU starts
+            // immediately (~0.2 ms) while CPU encodes Layers 8..39 + LM Head in parallel!
+            if s <= MAX_SPEC_VERIFY && l == 7 && num_layers > 12 {
+                enc.endEncoding();
+                cb.commit();
+                cb = self.ctx.new_command_buffer();
+                enc = cb.computeCommandEncoder().expect("computeCommandEncoder");
+            }
         }
 
         // 5. Final Hyper-Connection Mixer (`use_combine = false`) + LM Head
@@ -2102,10 +2641,26 @@ impl Qwen4MetalModel {
                     vocab as u32,
                     1,
                 );
+                if gpu_argmax {
+                    encode_qwen4_argmax_f32(
+                        &self.ctx,
+                        &enc,
+                        BufSlice::whole(&self.scratch.logits),
+                        BufSlice::whole(&self.scratch.argmax_part_val),
+                        BufSlice::whole(&self.scratch.argmax_part_id),
+                        BufSlice::whole(&self.scratch.argmax_part_nan),
+                        BufSlice::whole(&self.scratch.argmax_out),
+                        vocab as u32,
+                    );
+                }
                 enc.endEncoding();
                 cb.commit();
                 cb.waitUntilCompleted();
-                self.scratch.logits.as_slice::<f32>()[..vocab].to_vec()
+                if copy_logits_vec {
+                    self.scratch.logits.as_slice::<f32>()[..vocab].to_vec()
+                } else {
+                    Vec::new()
+                }
             }
             LogitsMode::All => {
                 if hyper_norm_ready {
@@ -2123,29 +2678,64 @@ impl Qwen4MetalModel {
                         fold_one,
                     );
                 }
-                let mut all_logits = Vec::with_capacity(s * vocab);
-                for t in 0..s {
-                    let x_off = t * (d as usize) * 4;
+                if s <= MAX_SPEC_VERIFY {
+                    // Single-dispatch batched LM Head (reads 286 MB weights ONCE for all s tokens!)
                     encode_qwen4_matmul_mlx(
                         &self.ctx,
                         &enc,
-                        BufSlice::at(&self.scratch.x_mixed, x_off),
+                        BufSlice::whole(&self.scratch.x_mixed),
                         self.mlx_weight(self.lm_head),
                         BufSlice::whole(&self.scratch.logits),
                         d,
                         vocab as u32,
-                        1,
+                        s as u32,
                     );
+                    if gpu_argmax {
+                        encode_qwen4_argmax_batch_f32(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::whole(&self.scratch.logits),
+                            BufSlice::whole(&self.scratch.argmax_part_val),
+                            BufSlice::whole(&self.scratch.argmax_part_id),
+                            BufSlice::whole(&self.scratch.argmax_part_nan),
+                            BufSlice::whole(&self.scratch.argmax_out),
+                            vocab as u32,
+                            s as u32,
+                        );
+                    }
                     enc.endEncoding();
                     cb.commit();
                     cb.waitUntilCompleted();
-                    all_logits.extend_from_slice(&self.scratch.logits.as_slice::<f32>()[..vocab]);
-                    if t + 1 < s {
-                        cb = self.ctx.new_command_buffer();
-                        enc = cb.computeCommandEncoder().expect("computeCommandEncoder");
+                    if copy_logits_vec {
+                        self.scratch.logits.as_slice::<f32>()[..s * vocab].to_vec()
+                    } else {
+                        Vec::new()
                     }
+                } else {
+                    let mut all_logits = Vec::with_capacity(s * vocab);
+                    for t in 0..s {
+                        let x_off = t * (d as usize) * 4;
+                        encode_qwen4_matmul_mlx(
+                            &self.ctx,
+                            &enc,
+                            BufSlice::at(&self.scratch.x_mixed, x_off),
+                            self.mlx_weight(self.lm_head),
+                            BufSlice::whole(&self.scratch.logits),
+                            d,
+                            vocab as u32,
+                            1,
+                        );
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        all_logits.extend_from_slice(&self.scratch.logits.as_slice::<f32>()[..vocab]);
+                        if t + 1 < s {
+                            cb = self.ctx.new_command_buffer();
+                            enc = cb.computeCommandEncoder().expect("computeCommandEncoder");
+                        }
+                    }
+                    all_logits
                 }
-                all_logits
             }
         };
 
@@ -2196,10 +2786,140 @@ impl Qwen4MetalModel {
             }};
         }
 
-        // Measure true end-to-end single-CB wall time first
+        // Measure true end-to-end single-CB wall time first (warm 3-run median)
+        let _ = self.forward(&[tok], LogitsMode::LastTokenOnly)?;
+        self.state_arena.restore_checkpoint(&saved);
         let t_e2e = Instant::now();
         let _ = self.forward(&[tok], LogitsMode::LastTokenOnly)?;
         prof.total_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
+        self.state_arena.restore_checkpoint(&saved);
+
+        let t_no_logits = Instant::now();
+        let _ = self.forward(&[tok], LogitsMode::None)?;
+        let no_logits_ms = t_no_logits.elapsed().as_secs_f64() * 1000.0;
+        self.state_arena.restore_checkpoint(&saved);
+
+        let t_gpu_am = Instant::now();
+        let _ = self.forward_decode_argmax_gpu(tok)?;
+        let gpu_am_ms = t_gpu_am.elapsed().as_secs_f64() * 1000.0;
+        self.state_arena.restore_checkpoint(&saved);
+
+        // Fine-grained single-CB per-kernel family profiler (all real layer weights back-to-back in 1 CB!)
+        macro_rules! single_cb_gpu {
+            ($body:expr) => {{
+                let t_enc = Instant::now();
+                let cb = self.ctx.new_command_buffer();
+                let enc = cb.computeCommandEncoder().expect("enc");
+                $body(&enc);
+                enc.endEncoding();
+                let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+                let t_wait = Instant::now();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0;
+                let wall_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
+                (gpu_ms, enc_ms, wall_ms)
+            }};
+        }
+        let (hc_norm_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                encode_qwen4_hc_inject_and_group_rms_norm(&self.ctx, enc, BufSlice::whole(&self.scratch.hyper), BufSlice::whole(&self.scratch.branch_out), BufSlice::whole(&self.scratch.hc_inject), self.t_slice(layer.attn_hc.hc_norm), BufSlice::whole(&self.scratch.hyper_norm), d, hc_count, eps, fold_one, 1);
+                encode_qwen4_hc_inject_and_group_rms_norm(&self.ctx, enc, BufSlice::whole(&self.scratch.hyper), BufSlice::whole(&self.scratch.branch_out), BufSlice::whole(&self.scratch.hc_inject), self.t_slice(layer.mlp_hc.hc_norm), BufSlice::whole(&self.scratch.hyper_norm), d, hc_count, eps, fold_one, 1);
+            }
+        });
+        let (hc_down_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                encode_qwen4_hc_down_act_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(layer.attn_hc.down), BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hc_inject), hc_dim, lowrank, hc_count, layer.attn_hc.block_inject.is_none(), 1);
+                encode_qwen4_hc_down_act_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(layer.mlp_hc.down), BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hc_inject), hc_dim, lowrank, hc_count, layer.mlp_hc.block_inject.is_none(), 1);
+            }
+            encode_qwen4_hc_down_act_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(self.final_hc.down), BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hc_inject), hc_dim, lowrank, hc_count, false, 1);
+        });
+        let (hc_up_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                encode_qwen4_hc_up_mix_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(layer.attn_hc.up), BufSlice::whole(&self.scratch.x_mixed), d, hc_count, lowrank, 1);
+                encode_qwen4_hc_up_mix_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(layer.mlp_hc.up), BufSlice::whole(&self.scratch.x_mixed), d, hc_count, lowrank, 1);
+            }
+            encode_qwen4_hc_up_mix_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.hc_w_low), BufSlice::whole(&self.scratch.hyper_norm), self.mlx_weight(self.final_hc.up), BufSlice::whole(&self.scratch.x_mixed), d, hc_count, lowrank, 1);
+        });
+        let (dn_fused4_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            let conv_dim = (2 * tc.linear_num_key_heads * tc.linear_key_head_dim + tc.linear_num_value_heads * tc.linear_value_head_dim) as u32;
+            let value_dim = (tc.linear_num_value_heads * tc.linear_value_head_dim) as u32;
+            let nv = tc.linear_num_value_heads as u32;
+            for layer in &self.layers {
+                if let AttnBranchWeights::Linear { w, .. } = &layer.attn {
+                    encode_qwen4_matmul_mlx_q4_fused4(&self.ctx, enc, BufSlice::whole(&self.scratch.x_mixed), self.mlx_weight(w.in_proj_qkv), BufSlice::whole(&self.scratch.qkv_a), conv_dim, self.mlx_weight(w.in_proj_z), BufSlice::whole(&self.scratch.buf_4k_a), value_dim, self.mlx_weight(w.in_proj_a), BufSlice::whole(&self.scratch.dn_a), nv, self.mlx_weight(w.in_proj_b), BufSlice::whole(&self.scratch.dn_b), nv, d, 1);
+                }
+            }
+        });
+        let (dn_out_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            let value_dim = (tc.linear_num_value_heads * tc.linear_value_head_dim) as u32;
+            for layer in &self.layers {
+                if let AttnBranchWeights::Linear { w, .. } = &layer.attn {
+                    encode_qwen4_matmul_mlx(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_4k_b), self.mlx_weight(w.out_proj), BufSlice::whole(&self.scratch.branch_out), value_dim, d, 1);
+                }
+            }
+        });
+        let (qsa_fused4_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            let q_gate_dim = (tc.num_attention_heads * tc.head_dim * 2) as u32;
+            let kv_dim = (tc.num_key_value_heads * tc.head_dim) as u32;
+            let idx_qk_dim = ((tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim) as u32;
+            for layer in &self.layers {
+                if let AttnBranchWeights::Full { w, .. } = &layer.attn {
+                    encode_qwen4_matmul_mlx_q4_fused4(&self.ctx, enc, BufSlice::whole(&self.scratch.x_mixed), self.mlx_weight(w.q_proj), BufSlice::whole(&self.scratch.qkv_a), q_gate_dim, self.mlx_weight(w.k_proj), BufSlice::whole(&self.scratch.buf_512_a), kv_dim, self.mlx_weight(w.v_proj), BufSlice::whole(&self.scratch.buf_512_b), kv_dim, self.mlx_weight(w.indexer_qk_proj), BufSlice::whole(&self.scratch.idx_qk), idx_qk_dim, d, 1);
+                }
+            }
+        });
+        let (qsa_oproj_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            let q_out_dim = (tc.num_attention_heads * tc.head_dim) as u32;
+            for layer in &self.layers {
+                if let AttnBranchWeights::Full { w, .. } = &layer.attn {
+                    encode_qwen4_matmul_mlx(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_4k_c), self.mlx_weight(w.o_proj), BufSlice::whole(&self.scratch.branch_out), q_out_dim, d, 1);
+                }
+            }
+        });
+        let (rtr_gemv_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                if let RouterGateWeight::Bf16(w) = layer.mlp.router_gate {
+                    encode_qwen4_matmul_bf16(&self.ctx, enc, BufSlice::whole(&self.scratch.x_mixed), self.t_slice(w), BufSlice::whole(&self.scratch.router_logits), d, tc.num_experts as u32, 1);
+                }
+            }
+        });
+        let (rtr_topk_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for _ in &self.layers {
+                encode_qwen4_moe_topk_softmax(&self.ctx, enc, BufSlice::whole(&self.scratch.router_logits), BufSlice::whole(&self.scratch.topk_ids), BufSlice::whole(&self.scratch.topk_weights), tc.num_experts as u32, tc.num_experts_per_tok as u32, 1);
+            }
+        });
+        let (moe_gu_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                let mlp = &layer.mlp;
+                encode_qwen4_switch_and_shared_gate_up_silu_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.x_mixed), BufSlice::whole(&self.scratch.topk_ids), self.mlx_weight(mlp.switch_gate), self.mlx_weight(mlp.switch_up), self.mlx_weight(mlp.shared_gate_proj), self.mlx_weight(mlp.shared_up_proj), self.mlx_weight(mlp.shared_expert_gate), BufSlice::whole(&self.scratch.moe_inter), BufSlice::whole(&self.scratch.buf_512_a), BufSlice::whole(&self.scratch.shared_gate), d, tc.moe_intermediate_size as u32, tc.num_experts_per_tok as u32, 1);
+            }
+        });
+        let (moe_dn_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            for layer in &self.layers {
+                let mlp = &layer.mlp;
+                encode_qwen4_switch_and_shared_down_accum_q4(&self.ctx, enc, BufSlice::whole(&self.scratch.moe_inter), BufSlice::whole(&self.scratch.topk_ids), BufSlice::whole(&self.scratch.topk_weights), self.mlx_weight(mlp.switch_down), BufSlice::whole(&self.scratch.buf_512_a), BufSlice::whole(&self.scratch.shared_gate), self.mlx_weight(mlp.shared_down_proj), BufSlice::whole(&self.scratch.branch_out), tc.moe_intermediate_size as u32, d, tc.num_experts_per_tok as u32, 1);
+            }
+        });
+        let (lm_1x_ms, _, _) = single_cb_gpu!(|enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
+            encode_qwen4_matmul_mlx(&self.ctx, enc, BufSlice::whole(&self.scratch.x_mixed), self.mlx_weight(self.lm_head), BufSlice::whole(&self.scratch.logits), d, tc.vocab_size as u32, 1);
+        });
+        println!(
+            "  [X-RAY 1-CB] E2E={:.2} ms | GpuArgmax={:.2} ms ({:.1} tok/s) | NoLogits={:.2} ms | hc_norm={:.2} hc_down={:.2} ({:.0} GB/s) hc_up={:.2} ({:.0} GB/s)",
+            prof.total_ms, gpu_am_ms, 1000.0 / gpu_am_ms.max(0.01), no_logits_ms,
+            hc_norm_ms, hc_down_ms, 97.0 / hc_down_ms.max(0.01), hc_up_ms, 96.0 / hc_up_ms.max(0.01)
+        );
+        println!(
+            "  [X-RAY 1-CB] dn_f4(30x)={:.2} ({:.0} GB/s) dn_out(30x)={:.2} ({:.0} GB/s) | qsa_f4(10x)={:.2} ({:.0} GB/s) qsa_o(10x)={:.2} ({:.0} GB/s)",
+            dn_fused4_ms, 424.0 / dn_fused4_ms.max(0.01), dn_out_ms, 142.0 / dn_out_ms.max(0.01),
+            qsa_fused4_ms, 113.0 / qsa_fused4_ms.max(0.01), qsa_oproj_ms, 47.0 / qsa_oproj_ms.max(0.01)
+        );
+        println!(
+            "  [X-RAY 1-CB] rtr_gemv(40x)={:.2} ({:.0} GB/s) rtr_topk(40x)={:.2} | moe_gu(40x)={:.2} ({:.0} GB/s) moe_dn(40x)={:.2} ({:.0} GB/s) | lm(1x)={:.2} ({:.0} GB/s)",
+            rtr_gemv_ms, 42.0 / rtr_gemv_ms.max(0.01), rtr_topk_ms,
+            moe_gu_ms, 425.0 / moe_gu_ms.max(0.01), moe_dn_ms, 212.0 / moe_dn_ms.max(0.01),
+            lm_1x_ms, 286.0 / lm_1x_ms.max(0.01)
+        );
         self.state_arena.restore_checkpoint(&saved);
 
         // Now measure per-stage breakdown
@@ -2246,7 +2966,7 @@ impl Qwen4MetalModel {
                     let dn_state_slice = BufSlice::at(&self.state_arena.deltanet_states, linear_slot * self.state_arena.deltanet_state_stride_bytes);
                     timed_gpu!(prof.deltanet_core_ms, |enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
                         encode_qwen4_deltanet_conv1d_step(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_a), conv_state_slice, self.t_slice(w.conv1d_w), BufSlice::whole(&self.scratch.qkv_b), conv_dim);
-                        encode_qwen4_deltanet_recurrence_decode(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_b), BufSlice::whole(&self.scratch.dn_a), BufSlice::whole(&self.scratch.dn_b), BufSlice::whole(&self.scratch.buf_4k_a), self.t_slice(w.a_log), self.t_slice(w.dt_bias), self.t_slice(w.norm_w), dn_state_slice, BufSlice::whole(&self.scratch.buf_4k_b), tc.linear_num_key_heads as u32, nv, tc.linear_key_head_dim as u32, eps, gate_is_sigmoid);
+                        encode_qwen4_deltanet_recurrence_decode(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_b), BufSlice::whole(&self.scratch.dn_a), BufSlice::whole(&self.scratch.dn_b), BufSlice::whole(&self.scratch.buf_4k_a), self.t_slice(w.a_log), self.t_slice(w.dt_bias), self.t_slice(w.norm_w), dn_state_slice, BufSlice::whole(&self.scratch.buf_4k_b), tc.linear_num_key_heads as u32, nv, tc.linear_key_head_dim as u32, eps, gate_is_sigmoid, 1);
                     });
                     timed_gpu!(prof.deltanet_proj_ms, |enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
                         encode_qwen4_matmul_mlx(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_4k_b), self.mlx_weight(w.out_proj), BufSlice::whole(&self.scratch.branch_out), value_dim, d, 1);
@@ -2265,14 +2985,14 @@ impl Qwen4MetalModel {
                     let idx_raw_k_slice = BufSlice::at(&self.state_arena.idx_raw_k, full_slot * self.state_arena.idx_raw_k_stride_bytes);
                     let idx_block_k_slice = BufSlice::at(&self.state_arena.idx_block_k, full_slot * self.state_arena.idx_block_k_stride_bytes);
                     timed_gpu!(prof.qsa_core_ms, |enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
-                        encode_qwen4_qsa_prep_q_gate(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_a), self.t_slice(w.q_norm), BufSlice::whole(&self.scratch.buf_4k_a), BufSlice::whole(&self.scratch.buf_4k_b), tc.num_attention_heads as u32, tc.head_dim as u32, rotary_dim, pos_start as u32, rope_theta, eps, fold_one, 1);
-                        encode_qwen4_qsa_prep_kv_store(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_512_a), BufSlice::whole(&self.scratch.buf_512_b), self.t_slice(w.k_norm), kv_k_slice, kv_v_slice, tc.num_key_value_heads as u32, tc.head_dim as u32, rotary_dim, pos_start as u32, rope_theta, eps, fold_one, 1);
-                        encode_qwen4_qsa_indexer_prep(&self.ctx, enc, BufSlice::whole(&self.scratch.idx_qk), self.t_slice(w.indexer_q_ln), BufSlice::whole(&self.scratch.idx_q), idx_raw_k_slice, tc.indexer_n_heads as u32, tc.indexer_head_dim as u32, rotary_dim, pos_start as u32, rope_theta, eps, fold_one, 1);
+                        encode_qwen4_qsa_prep_all_decode(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_a), self.t_slice(w.q_norm), BufSlice::whole(&self.scratch.buf_4k_a), BufSlice::whole(&self.scratch.buf_4k_b), BufSlice::whole(&self.scratch.buf_512_a), BufSlice::whole(&self.scratch.buf_512_b), self.t_slice(w.k_norm), kv_k_slice, kv_v_slice, BufSlice::whole(&self.scratch.idx_qk), self.t_slice(w.indexer_q_ln), BufSlice::whole(&self.scratch.idx_q), idx_raw_k_slice, tc.num_attention_heads as u32, tc.num_key_value_heads as u32, tc.head_dim as u32, tc.indexer_n_heads as u32, tc.indexer_head_dim as u32, rotary_dim, pos_start as u32, rope_theta, eps, fold_one);
                         if num_new_blocks > 0 {
                             encode_qwen4_qsa_indexer_compress_blocks(&self.ctx, enc, idx_raw_k_slice, self.t_slice(w.indexer_k_ln), idx_block_k_slice, prev_complete as u32, num_new_blocks as u32, compress_ratio as u32, tc.indexer_head_dim as u32, rotary_dim, rope_theta, eps, fold_one);
                         }
                         if !use_sparse_qsa {
-                            encode_qwen4_qsa_attention_dense(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_4k_a), BufSlice::whole(&self.scratch.buf_4k_b), kv_k_slice, kv_v_slice, BufSlice::whole(&self.scratch.buf_4k_c), tc.num_attention_heads as u32, tc.num_key_value_heads as u32, tc.head_dim as u32, pos_start as u32, 1);
+                            let dense_splits = if kv_len_after >= 512 { 16u32 } else { 8u32 };
+                            encode_qwen4_qsa_attention_dense_splitk_gqa4(&self.ctx, enc, BufSlice::whole(&self.scratch.buf_4k_a), kv_k_slice, kv_v_slice, BufSlice::whole(&self.scratch.qsa_splitk_out), BufSlice::whole(&self.scratch.qsa_splitk_ml), tc.num_attention_heads as u32, tc.num_key_value_heads as u32, tc.head_dim as u32, pos_start as u32, dense_splits);
+                            encode_qwen4_qsa_splitk_reduce(&self.ctx, enc, BufSlice::whole(&self.scratch.qsa_splitk_out), BufSlice::whole(&self.scratch.qsa_splitk_ml), BufSlice::whole(&self.scratch.buf_4k_b), BufSlice::whole(&self.scratch.buf_4k_c), tc.num_attention_heads as u32, tc.head_dim as u32, dense_splits);
                         } else {
                             encode_qwen4_qsa_indexer_score_blocks(&self.ctx, enc, BufSlice::whole(&self.scratch.idx_q), idx_block_k_slice, BufSlice::whole(&self.scratch.idx_scores), new_complete as u32, pos_start as u32, compress_ratio as u32, tc.indexer_n_heads as u32, tc.indexer_head_dim as u32, 1);
                             encode_qwen4_qsa_select_topk_blocks(&self.ctx, enc, BufSlice::whole(&self.scratch.idx_scores), BufSlice::whole(&self.scratch.idx_selected_blocks), new_complete as u32, pos_start as u32, compress_ratio as u32, block_topk as u32, 1);
@@ -2469,6 +3189,29 @@ impl Qwen4MetalModel {
                     timed_gpu!(prof.deltanet_recur_ms, |enc: &gallop_metal::ProtocolObject<dyn objc2_metal::MTLComputeCommandEncoder>| {
                         if s >= 64 && tc.linear_key_head_dim == 128 && tc.linear_value_head_dim == 128 {
                             encode_qwen4_deltanet_chunk_wy(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_b), BufSlice::whole(&self.scratch.dn_a), BufSlice::whole(&self.scratch.dn_b), BufSlice::whole(&self.scratch.buf_4k_a), self.t_slice(w.a_log), self.t_slice(w.dt_bias), self.t_slice(w.norm_w), dn_state_slice, BufSlice::whole(&self.scratch.wy_qg), BufSlice::whole(&self.scratch.wy_kdecay), BufSlice::whole(&self.scratch.wy_w), BufSlice::whole(&self.scratch.wy_u_raw), BufSlice::whole(&self.scratch.wy_m), BufSlice::whole(&self.scratch.wy_g_end), BufSlice::whole(&self.scratch.qkv_a), BufSlice::whole(&self.scratch.buf_4k_b), tc.linear_num_key_heads as u32, nv, tc.linear_key_head_dim as u32, s as u32, eps, gate_is_sigmoid);
+                        } else if s <= MAX_SPEC_VERIFY
+                            && tc.linear_key_head_dim == 128
+                            && tc.linear_value_head_dim == 128
+                        {
+                            encode_qwen4_deltanet_recurrence_decode(
+                                &self.ctx,
+                                enc,
+                                BufSlice::whole(&self.scratch.qkv_b),
+                                BufSlice::whole(&self.scratch.dn_a),
+                                BufSlice::whole(&self.scratch.dn_b),
+                                BufSlice::whole(&self.scratch.buf_4k_a),
+                                self.t_slice(w.a_log),
+                                self.t_slice(w.dt_bias),
+                                self.t_slice(w.norm_w),
+                                dn_state_slice,
+                                BufSlice::whole(&self.scratch.buf_4k_b),
+                                tc.linear_num_key_heads as u32,
+                                nv,
+                                tc.linear_key_head_dim as u32,
+                                eps,
+                                gate_is_sigmoid,
+                                s as u32,
+                            );
                         } else {
                             encode_qwen4_deltanet_recurrence(&self.ctx, enc, BufSlice::whole(&self.scratch.qkv_b), BufSlice::whole(&self.scratch.dn_a), BufSlice::whole(&self.scratch.dn_b), BufSlice::whole(&self.scratch.buf_4k_a), self.t_slice(w.a_log), self.t_slice(w.dt_bias), self.t_slice(w.norm_w), dn_state_slice, BufSlice::whole(&self.scratch.buf_4k_b), tc.linear_num_key_heads as u32, nv, tc.linear_key_head_dim as u32, s as u32, eps, gate_is_sigmoid);
                         }
@@ -2669,7 +3412,7 @@ impl Qwen4MetalModel {
         hc_dim: u32,
         lowrank: u32,
     ) -> bool {
-        seq_len >= 8
+        seq_len > MAX_SPEC_VERIFY as u32
             && hc.block_inject.is_none()
             && hc.down.bits == 4
             && hc.up.bits == 4
@@ -2693,7 +3436,7 @@ impl Qwen4MetalModel {
     ) {
         let hc_dim = hc_count * d;
         let fused_combine = use_combine && hc.block_inject.is_none();
-        let can_fuse_q4_decode = seq_len < 8
+        let can_fuse_q4_decode = seq_len <= MAX_SPEC_VERIFY as u32
             && hc.down.bits == 4
             && hc.up.bits == 4
             && lowrank == 256
