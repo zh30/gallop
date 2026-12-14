@@ -218,32 +218,7 @@ pub fn verify_speculative_block_exact(
 /// 50x faster thresholded temperature sampler (runs ~100 exp() instead of 201,024 exp()!).
 /// Tokens with `(x - max) / T < -18.0` have probability `< 1.5e-8` and are skipped with zero heap blowup.
 pub fn sample_temperature_fast(logits: &[f32], temperature: f32, rng: &mut impl Rng) -> u32 {
-    if temperature <= 1e-6 {
-        return argmax(logits);
-    }
-    let inv_t = 1.0f32 / temperature;
-    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let cutoff = max_v - 18.0 * temperature;
-    let mut sum = 0.0f32;
-    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
-    for (i, &x) in logits.iter().enumerate() {
-        if x >= cutoff {
-            let e = ((x - max_v) * inv_t).exp();
-            sum += e;
-            cands.push((i as u32, e));
-        }
-    }
-    if sum <= 0.0 || cands.is_empty() {
-        return argmax(logits);
-    }
-    let mut r: f32 = rng.random::<f32>() * sum;
-    for &(id, w) in &cands {
-        r -= w;
-        if r <= 0.0 {
-            return id;
-        }
-    }
-    cands.last().map(|x| x.0).unwrap_or(0)
+    sample_temperature_with_prob(logits, temperature, rng).0
 }
 
 /// Thresholded temperature sampler returning `(token_id, probability)` for exact lossless

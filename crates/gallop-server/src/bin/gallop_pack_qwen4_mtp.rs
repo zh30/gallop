@@ -262,7 +262,9 @@ fn write_aligned_safetensors(
     }
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     let tmp = path.with_extension("safetensors.tmp");
     let mut w = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&tmp)?);

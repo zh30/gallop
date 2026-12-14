@@ -542,7 +542,6 @@ impl Qwen4ModelFiles {
                         .unwrap_or(raw_name)
                         .to_string();
                     mtp_weights_bytes += span.byte_len as u64;
-                    gpu_weights_bytes += span.byte_len as u64;
                     index.insert(canon, (shard_idx, span.clone()));
                     continue;
                 }
@@ -587,18 +586,35 @@ impl Qwen4ModelFiles {
             && index.contains_key("mtp.layers.0.self_attn.q_proj.weight")
             && index.contains_key("mtp.layers.0.mlp.switch_mlp.gate_proj.weight")
             && index.contains_key("mtp.hyper_connection_mixer.hc_norm.weight");
+        if has_mtp {
+            gpu_weights_bytes += mtp_weights_bytes;
+        } else {
+            mtp_weights_bytes = 0;
+        }
         let mtp_norms_need_fold_one = if has_mtp {
-            let (s_idx, span) = &index["mtp.pre_fc_norm_embedding.weight"];
-            let base = shards[*s_idx].as_ptr();
-            let bytes = unsafe { std::slice::from_raw_parts(base.add(span.file_offset), span.byte_len) };
-            let mean: f32 = bytes
-                .chunks_exact(2)
-                .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                .sum::<f32>()
-                / (bytes.len() / 2).max(1) as f32;
-            // Official unfolded GemmaRMSNorm `mtp.pre_fc_norm_embedding.weight` has mean ~ -0.85;
-            // folded `(1 + w)` has mean ~ +0.15!
-            mean < -0.25
+            let norm_key = "mtp.pre_fc_norm_embedding.weight";
+            let (s_idx, span) = &index[norm_key];
+            if span.dtype == safetensors::Dtype::BF16 {
+                let raw_name = if shards[*s_idx].has_tensor(norm_key) {
+                    norm_key
+                } else {
+                    "model.mtp.pre_fc_norm_embedding.weight"
+                };
+                if let Ok(bytes) = shards[*s_idx].tensor_bytes(raw_name) {
+                    let mean: f32 = bytes
+                        .chunks_exact(2)
+                        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                        .sum::<f32>()
+                        / (bytes.len() / 2).max(1) as f32;
+                    // Official unfolded GemmaRMSNorm `mtp.pre_fc_norm_embedding.weight` has mean ~ -0.85;
+                    // folded `(1 + w)` has mean ~ +0.15!
+                    mean < -0.25
+                } else {
+                    norms_need_fold_one
+                }
+            } else {
+                norms_need_fold_one
+            }
         } else {
             false
         };

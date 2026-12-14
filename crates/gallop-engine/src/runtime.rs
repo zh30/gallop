@@ -712,6 +712,7 @@ impl GallopRuntime {
         }
         if let Some(q) = g.qwen4_model.as_mut() {
             q.state_arena.zeroize_all();
+            q.mtp_zeroize();
         }
         if let Some(dm) = g.dspark_model.as_mut() {
             dm.reset();
@@ -850,6 +851,7 @@ impl GallopRuntime {
         }
         if let Some(q) = g.qwen4_model.as_mut() {
             q.state_arena.zeroize_all();
+            q.mtp_zeroize();
         }
         if let Some(dm) = g.dspark_model.as_mut() {
             dm.reset();
@@ -1896,6 +1898,7 @@ impl GallopRuntime {
                 } else {
                     let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
                     m.state_arena.reset();
+                    m.mtp_invalidate();
                     g.live_seq_tokens.clear();
                     g.qwen4_checkpoints.clear();
                     (0, 0)
@@ -1926,6 +1929,7 @@ impl GallopRuntime {
                 } else {
                     let m = g.qwen4_model.as_mut().context("Qwen4 model not loaded")?;
                     m.state_arena.reset();
+                    m.mtp_invalidate();
                     g.live_seq_tokens.clear();
                     g.qwen4_checkpoints.clear();
                     (0, 0)
@@ -1943,8 +1947,10 @@ impl GallopRuntime {
         let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
         g.cache.record_lookup(hit_tier, cached_tokens);
 
+        let mtp_loaded = g.qwen4_model.as_ref().map(|m| m.has_mtp()).unwrap_or(false);
         let ready_status = format!(
-            "Qwen4 35B-A3B ready (GPU: {gpu_gib:.1} GiB, MMap PLE: {ple_gib:.1} GiB, QSA+DeltaNet, MaxCtx: {}K)",
+            "Qwen4 35B-A3B ready (GPU: {gpu_gib:.1} GiB, MMap PLE: {ple_gib:.1} GiB, QSA+DeltaNet{}, MaxCtx: {}K)",
+            if mtp_loaded { "+MTP" } else { "" },
             max_ctx / 1024
         );
         g.state = EngineState::Generating;
@@ -2287,6 +2293,7 @@ impl GallopRuntime {
 
                 // Tier 2: Official Qwen4 1207 Neural MTP Drafter (works on fresh prose & brand-new code!)
                 let mut used_mtp = false;
+                let mut mtp_draft_logits: Option<Vec<Vec<f32>>> = None;
                 let spec_prop: Option<DraftProposal> = if suffix_prop.is_some() {
                     suffix_prop
                 } else if spec_enabled
@@ -2313,11 +2320,12 @@ impl GallopRuntime {
                             None
                         }
                     } else {
-                        let (toks, probs) = m.mtp_sync_and_draft_sampled(next_tok, k_mtp, |l| {
+                        let (toks, probs, d_logits) = m.mtp_sync_and_draft_sampled(next_tok, k_mtp, |l| {
                             sample_temperature_with_prob(l, temp, &mut rng)
                         })?;
                         if !toks.is_empty() {
                             used_mtp = true;
+                            mtp_draft_logits = Some(d_logits);
                             Some(DraftProposal {
                                 draft_tokens: toks,
                                 draft_probs: probs,
@@ -2361,7 +2369,19 @@ impl GallopRuntime {
                                 for i in 0..=k_draft {
                                     rows.push(&flat[i * vocab_sz..(i + 1) * vocab_sz]);
                                 }
-                                let out = verify_speculative_block(&prop, &rows, temp, &mut rng);
+                                let out = if let Some(ref d_vecs) = mtp_draft_logits {
+                                    let d_slices: Vec<&[f32]> =
+                                        d_vecs.iter().map(|v| v.as_slice()).collect();
+                                    verify_speculative_block_exact(
+                                        &prop,
+                                        &rows,
+                                        Some(&d_slices),
+                                        temp,
+                                        &mut rng,
+                                    )
+                                } else {
+                                    verify_speculative_block(&prop, &rows, temp, &mut rng)
+                                };
                                 (guard, out)
                             };
                             let acc = out.accepted_draft_count;

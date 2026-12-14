@@ -1104,12 +1104,32 @@ impl Qwen4MetalModel {
                 },
                 norms_need_fold_one: files.mtp_norms_need_fold_one,
             };
-            Some(Qwen4MtpState::allocate(
-                &ctx,
-                &files,
-                state_arena.max_context_tokens,
-                mtp_weights,
-            )?)
+            let is_q4_gs64 = |m: MlxLinearRef| m.bits == 4 && m.group_size == 64;
+            let mtp_kernels_compatible = tc.moe_intermediate_size == tc.shared_expert_intermediate_size
+                && is_q4_gs64(mtp_weights.attn.q_proj)
+                && is_q4_gs64(mtp_weights.attn.k_proj)
+                && is_q4_gs64(mtp_weights.attn.v_proj)
+                && is_q4_gs64(mtp_weights.attn.indexer_qk_proj)
+                && is_q4_gs64(mtp_weights.mlp.switch_gate)
+                && is_q4_gs64(mtp_weights.mlp.switch_up)
+                && is_q4_gs64(mtp_weights.mlp.switch_down)
+                && is_q4_gs64(mtp_weights.mlp.shared_gate_proj)
+                && is_q4_gs64(mtp_weights.mlp.shared_up_proj)
+                && is_q4_gs64(mtp_weights.mlp.shared_down_proj)
+                && is_q4_gs64(mtp_weights.mlp.shared_expert_gate);
+            if mtp_kernels_compatible {
+                Some(Qwen4MtpState::allocate(
+                    &ctx,
+                    &files,
+                    state_arena.max_context_tokens,
+                    mtp_weights,
+                )?)
+            } else {
+                tracing::warn!(
+                    "Qwen4 MTP weights present but not Q4/group_size=64; disabling neural MTP drafter"
+                );
+                None
+            }
         } else {
             None
         };
@@ -1405,6 +1425,19 @@ impl Qwen4MetalModel {
     /// Explicitly invalidate MTP KV sync (e.g. after restoring an L2/L3 snapshot that lacks MTP KV).
     pub fn mtp_invalidate(&mut self) {
         if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset();
+        }
+    }
+
+    /// Securely zeroize all MTP KV, indexer, and pending hidden buffers on privacy cache purge.
+    pub fn mtp_zeroize(&mut self) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.kv_k.zeroize();
+            mtp.kv_v.zeroize();
+            mtp.idx_raw_k.zeroize();
+            mtp.idx_block_k.zeroize();
+            mtp.pending_hiddens.zeroize();
+            mtp.mtp_hyper.zeroize();
             mtp.reset();
         }
     }
@@ -2168,14 +2201,16 @@ impl Qwen4MetalModel {
     }
 
     /// Sync pending target hidden states + `next_tok` into Qwen4's Neural MTP KV cache,
-    /// then draft `k_draft` tokens using caller-supplied sampler `sample_fn(logits) -> (tok, prob)`
-    /// for 100% lossless Leviathan rejection sampling when `temperature > 0`!
+    /// then draft `k_draft` tokens using caller-supplied sampler `sample_fn(logits) -> (tok, prob)`,
+    /// returning `(tokens, probs, full_draft_logits)` for 100% mathematically lossless
+    /// `verify_speculative_block_exact` rejection sampling (`norm(max(0, p - q))`) when `temperature > 0`!
+    /// Returns empty vectors if any non-finite logit (NaN/Inf) is detected.
     pub fn mtp_sync_and_draft_sampled(
         &mut self,
         next_tok: u32,
         k_draft: usize,
         mut sample_fn: impl FnMut(&[f32]) -> (u32, f32),
-    ) -> Result<(Vec<u32>, Vec<f32>)> {
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<Vec<f32>>)> {
         anyhow::ensure!(self.mtp_is_synced(), "MTP state not synced with target seq_pos");
         anyhow::ensure!((1..=MAX_SPEC_VERIFY - 1).contains(&k_draft));
         let vocab = self.files.config.text_config.vocab_size;
@@ -2189,8 +2224,6 @@ impl Qwen4MetalModel {
         let sync_len = sync_tokens.len();
 
         self.mtp_forward_raw(&sync_tokens, true, None, sync_pos, true, false)?;
-        let (tok0, prob0) = sample_fn(&self.scratch.logits.as_slice::<f32>()[..vocab]);
-
         let new_synced_pos = sync_pos + sync_len;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.synced_pos = new_synced_pos;
@@ -2198,10 +2231,18 @@ impl Qwen4MetalModel {
             mtp.pending_tokens.clear();
         }
 
+        let logits0 = &self.scratch.logits.as_slice::<f32>()[..vocab];
+        if logits0.iter().any(|v| !v.is_finite()) {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let (tok0, prob0) = sample_fn(logits0);
+
         let mut toks = Vec::with_capacity(k_draft);
         let mut probs = Vec::with_capacity(k_draft);
+        let mut draft_logits = Vec::with_capacity(k_draft);
         toks.push(tok0);
         probs.push(prob0);
+        draft_logits.push(logits0.to_vec());
 
         let mut prev_tok = tok0;
         for step in 1..k_draft {
@@ -2210,12 +2251,17 @@ impl Qwen4MetalModel {
                 break;
             }
             self.mtp_forward_raw(&[prev_tok], false, None, pos, true, false)?;
-            let (ti, pi) = sample_fn(&self.scratch.logits.as_slice::<f32>()[..vocab]);
+            let li = &self.scratch.logits.as_slice::<f32>()[..vocab];
+            if li.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+            let (ti, pi) = sample_fn(li);
             toks.push(ti);
             probs.push(pi);
+            draft_logits.push(li.to_vec());
             prev_tok = ti;
         }
-        Ok((toks, probs))
+        Ok((toks, probs, draft_logits))
     }
 
     fn forward_chunk(&mut self, chunk: &[u32], logits_mode: LogitsMode) -> Result<Vec<f32>> {

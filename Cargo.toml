@@ -13,6 +13,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "Pure-Rust + hand-written Metal 4 local LLM engine & native GPUI macOS app for Qwen4-35B-A3B and Inkling-2-Mini on Apple Silicon"
+repository = "https://github.com/zh30/gallop"
+homepage = "https://github.com/zh30/gallop"
+readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0"
