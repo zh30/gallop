@@ -463,10 +463,16 @@ pub struct Qwen4ModelFiles {
     /// True if checkpoint RMSNorm weights store `w` for `(1 + w)` (HF / mlx-vlm);
     /// false if `1 + w` is already folded in (mlx-lm `Qwen4-35B-A3B-4bit-text`).
     pub norms_need_fold_one: bool,
+    /// True if official Qwen4 MTP neural speculative weights (`mtp.safetensors` or inline `mtp.*`) are present.
+    pub has_mtp: bool,
+    /// True if MTP GemmaRMSNorm weights need `+1.0` folding (auto-detected from `mtp.pre_fc_norm_embedding.weight`).
+    pub mtp_norms_need_fold_one: bool,
     /// Zero-copy mmap PLE table metadata (one entry per layer in `ple_layer_ids`).
     pub ple_tables: Vec<PleTableSpec>,
     /// Exact total bytes of non-PLE tensors (GPU-resident weights).
     pub gpu_weights_bytes: u64,
+    /// Exact total bytes of GPU-resident MTP weights (included in `gpu_weights_bytes`).
+    pub mtp_weights_bytes: u64,
     /// Exact total bytes of PLE N-gram tables (kept in zero-copy SSD/page-cache mmap).
     pub ple_mmap_bytes: u64,
 }
@@ -502,23 +508,42 @@ impl Qwen4ModelFiles {
             )));
         };
 
-        let mut shards = Vec::with_capacity(shard_files.len());
+        let mut shards = Vec::with_capacity(shard_files.len() + 1);
         let mut index = HashMap::new();
         let mut has_lm_prefix = false;
         let mut has_sharded_ngram = false;
         let mut gpu_weights_bytes = 0u64;
+        let mut mtp_weights_bytes = 0u64;
         let mut ple_mmap_bytes = 0u64;
 
-        for (shard_idx, path) in shard_files.iter().enumerate() {
+        // Auto-discover standalone `mtp.safetensors` or `model-mtp.safetensors` sidecar if not in index json
+        let mut all_shard_files = shard_files;
+        for cand in ["mtp.safetensors", "model-mtp.safetensors"] {
+            let p = dir.join(cand);
+            if p.exists() && !all_shard_files.iter().any(|x| x == &p) {
+                all_shard_files.push(p);
+                break;
+            }
+        }
+
+        for (shard_idx, path) in all_shard_files.iter().enumerate() {
             let mapped = MappedSafetensors::open(path)?;
             for (raw_name, span) in &mapped.tensors {
-                // Skip vision tower & MTP head if present in multimodal checkpoint
-                if raw_name.starts_with("mtp.")
-                    || raw_name.starts_with("model.mtp.")
-                    || raw_name.starts_with("visual.")
+                // Skip vision tower if present in multimodal checkpoint
+                if raw_name.starts_with("visual.")
                     || raw_name.starts_with("model.visual.")
                     || raw_name.starts_with("vision_tower.")
                 {
+                    continue;
+                }
+                if raw_name.starts_with("mtp.") || raw_name.starts_with("model.mtp.") {
+                    let canon = raw_name
+                        .strip_prefix("model.")
+                        .unwrap_or(raw_name)
+                        .to_string();
+                    mtp_weights_bytes += span.byte_len as u64;
+                    gpu_weights_bytes += span.byte_len as u64;
+                    index.insert(canon, (shard_idx, span.clone()));
                     continue;
                 }
                 if raw_name.starts_with("model.language_model.")
@@ -553,6 +578,30 @@ impl Qwen4ModelFiles {
         }
 
         let norms_need_fold_one = has_lm_prefix || has_sharded_ngram;
+
+        // Auto-detect whether complete Qwen4 MTP weights are present & whether their GemmaRMSNorm weights need `+1.0` folding
+        let has_mtp = index.contains_key("mtp.pre_fc_norm_embedding.weight")
+            && index.contains_key("mtp.pre_fc_norm_hidden.weight")
+            && index.contains_key("mtp.fc_embedding.weight")
+            && index.contains_key("mtp.fc_hidden.weight")
+            && index.contains_key("mtp.layers.0.self_attn.q_proj.weight")
+            && index.contains_key("mtp.layers.0.mlp.switch_mlp.gate_proj.weight")
+            && index.contains_key("mtp.hyper_connection_mixer.hc_norm.weight");
+        let mtp_norms_need_fold_one = if has_mtp {
+            let (s_idx, span) = &index["mtp.pre_fc_norm_embedding.weight"];
+            let base = shards[*s_idx].as_ptr();
+            let bytes = unsafe { std::slice::from_raw_parts(base.add(span.file_offset), span.byte_len) };
+            let mean: f32 = bytes
+                .chunks_exact(2)
+                .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .sum::<f32>()
+                / (bytes.len() / 2).max(1) as f32;
+            // Official unfolded GemmaRMSNorm `mtp.pre_fc_norm_embedding.weight` has mean ~ -0.85;
+            // folded `(1 + w)` has mean ~ +0.15!
+            mean < -0.25
+        } else {
+            false
+        };
 
         let read_i64_tensor = |key: &str| -> Option<Vec<u64>> {
             let (shard_idx, span) = index.get(key)?;
@@ -682,8 +731,11 @@ impl Qwen4ModelFiles {
             index,
             tokenizer_path,
             norms_need_fold_one,
+            has_mtp,
+            mtp_norms_need_fold_one,
             ple_tables,
             gpu_weights_bytes,
+            mtp_weights_bytes,
             ple_mmap_bytes,
         };
         files.verify_core_tensors()?;

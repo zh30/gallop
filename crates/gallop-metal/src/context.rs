@@ -295,6 +295,7 @@ impl MetalContext {
             "qwen4_switch_moe_gate_up_silu_grouped_q4",
             "qwen4_switch_moe_down_grouped_q4",
             "qwen4_moe_reduce_partials_and_shared_f32",
+            "qwen4_mtp_add_embed_broadcast_f32",
         ];
 
         for name in qwen4_kernel_names {

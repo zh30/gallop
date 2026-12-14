@@ -36,6 +36,10 @@ path = "src/bin/gallop_qwen4_prefill_bench.rs"
 name = "gallop-apply-abliteration"
 path = "src/bin/gallop_apply_abliteration.rs"
 
+[[bin]]
+name = "gallop-pack-qwen4-mtp"
+path = "src/bin/gallop_pack_qwen4_mtp.rs"
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -45,6 +49,7 @@ gallop-engine = { path = "../gallop-engine" }
 gallop-metal = { path = "../gallop-metal" }
 gallop-protocol = { path = "../gallop-protocol" }
 gallop-weights = { path = "../gallop-weights" }
+half.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

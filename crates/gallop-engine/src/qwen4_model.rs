@@ -22,7 +22,8 @@ use gallop_metal::{
     encode_qwen4_matmul_mlx_q4_mma32x64_fused4, encode_qwen4_moe_build_expert_tiles,
     encode_qwen4_moe_build_expert_tiles_bm64, encode_qwen4_moe_reduce_partials_and_shared,
     encode_qwen4_moe_reduce_partials_and_shared_f32,
-    encode_qwen4_moe_topk_softmax, encode_qwen4_ple_gate, encode_qwen4_qsa_attention_dense,
+    encode_qwen4_moe_topk_softmax, encode_qwen4_mtp_add_embed_broadcast, encode_qwen4_ple_gate,
+    encode_qwen4_qsa_attention_dense,
     encode_qwen4_qsa_attention_dense_splitk_gqa4,
     encode_qwen4_qsa_attention_sparse, encode_qwen4_qsa_attention_sparse_splitk,
     encode_qwen4_qsa_indexer_compress_blocks, encode_qwen4_qsa_indexer_prep,
@@ -48,6 +49,8 @@ use std::sync::Arc;
 const MAX_PREFILL_CHUNK: usize = 2048;
 const QSA_SPLITK_SPLITS: u32 = 16;
 pub const MAX_SPEC_VERIFY: usize = 8;
+const MAX_MTP_CHUNK: usize = 128;
+const MAX_MTP_PENDING: usize = 16;
 
 /// Lightweight CPU metadata returned by `forward_verify_*` so `rollback_speculative` can restore
 /// bit-exact state at `orig_pos + kept_tokens.len()` in ~0.35 ms on GPU (or 0.00 ms if all accepted!).
@@ -154,6 +157,78 @@ struct Qwen4LayerWeights {
     attn: AttnBranchWeights,
     mlp_hc: HyperConnWeights,
     mlp: MoeWeights,
+}
+
+struct Qwen4MtpWeights {
+    pre_fc_norm_embedding: TensorRef,
+    pre_fc_norm_hidden: TensorRef,
+    fc_embedding: MlxLinearRef,
+    fc_hidden: MlxLinearRef,
+    attn_hc: HyperConnWeights,
+    attn: QsaAttnWeights,
+    mlp_hc: HyperConnWeights,
+    mlp: MoeWeights,
+    final_hc: HyperConnWeights,
+    norms_need_fold_one: bool,
+}
+
+/// Dedicated 1-layer QSA KV/Indexer state & pending target-hidden sync queue for Qwen4 Neural MTP.
+struct Qwen4MtpState {
+    weights: Qwen4MtpWeights,
+    kv_k: MetalBuffer,
+    kv_v: MetalBuffer,
+    idx_raw_k: MetalBuffer,
+    idx_block_k: MetalBuffer,
+    /// Scratch buffers sized for up to `MAX_MTP_CHUNK` (128) tokens (~10 MiB total)
+    mtp_hyper: MetalBuffer,
+    mtp_emb: MetalBuffer,
+    mtp_emb_norm: MetalBuffer,
+    mtp_hid_norm: MetalBuffer,
+    /// Un-ingested target `multi_hidden` rows `[synced_pos .. synced_pos + pending_hiddens_len]` (`[MAX_MTP_PENDING, 8192]`)
+    pending_hiddens: MetalBuffer,
+    pending_hiddens_len: usize,
+    /// Un-ingested look-ahead token IDs `[synced_pos + 1 .. synced_pos + pending_hiddens_len]` (len = `pending_hiddens_len - 1`)
+    pending_tokens: Vec<u32>,
+    /// Next MTP KV slot to write (always satisfies `synced_pos + pending_hiddens_len == state_arena.seq_pos` when synced!)
+    synced_pos: usize,
+}
+
+impl Qwen4MtpState {
+    fn allocate(
+        ctx: &MetalContext,
+        files: &Qwen4ModelFiles,
+        max_ctx: usize,
+        weights: Qwen4MtpWeights,
+    ) -> Result<Self> {
+        let tc = &files.config.text_config;
+        let d = tc.hidden_size;
+        let hc_dim = tc.hc_count * d;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let compress_ratio = tc.indexer_compress_ratio.max(1);
+        let max_blocks = (max_ctx / compress_ratio + 1).max(1024);
+
+        Ok(Self {
+            weights,
+            kv_k: ctx.alloc_buffer(max_ctx * kv_dim * 2)?,
+            kv_v: ctx.alloc_buffer(max_ctx * kv_dim * 2)?,
+            idx_raw_k: ctx.alloc_buffer(max_ctx * tc.indexer_head_dim * 2)?,
+            idx_block_k: ctx.alloc_buffer(max_blocks * tc.indexer_head_dim * 2)?,
+            mtp_hyper: ctx.alloc_buffer(MAX_MTP_CHUNK * hc_dim * 4)?,
+            mtp_emb: ctx.alloc_buffer(MAX_MTP_CHUNK * d * 4)?,
+            mtp_emb_norm: ctx.alloc_buffer(MAX_MTP_CHUNK * d * 4)?,
+            mtp_hid_norm: ctx.alloc_buffer(MAX_MTP_CHUNK * hc_dim * 4)?,
+            pending_hiddens: ctx.alloc_buffer(MAX_MTP_PENDING * hc_dim * 4)?,
+            pending_hiddens_len: 0,
+            pending_tokens: Vec::with_capacity(MAX_MTP_PENDING),
+            synced_pos: 0,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.synced_pos = 0;
+        self.pending_hiddens_len = 0;
+        self.pending_tokens.clear();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -795,6 +870,7 @@ pub struct Qwen4MetalModel {
     final_hc: HyperConnWeights,
     lm_head: MlxLinearRef,
     layers: Vec<Qwen4LayerWeights>,
+    mtp: Option<Qwen4MtpState>,
 }
 
 impl Qwen4MetalModel {
@@ -965,6 +1041,79 @@ impl Qwen4MetalModel {
         let state_arena = Qwen4StateArena::allocate(&ctx, &files, max_context_tokens)?;
         let scratch = Qwen4ScratchBuffers::allocate(&ctx, &files, state_arena.max_context_tokens)?;
 
+        let mtp = if files.has_mtp {
+            let p = "mtp.layers.0";
+            let attn_bi_prefix = format!("{p}.attn_hyper_connection.block_inject_weight");
+            let mlp_bi_prefix = format!("{p}.mlp_hyper_connection.block_inject_weight");
+            let router_prefix = format!("{p}.mlp.gate");
+            let mtp_weights = Qwen4MtpWeights {
+                pre_fc_norm_embedding: resolve("mtp.pre_fc_norm_embedding.weight")?,
+                pre_fc_norm_hidden: resolve("mtp.pre_fc_norm_hidden.weight")?,
+                fc_embedding: resolve_mlx("mtp.fc_embedding", d)?,
+                fc_hidden: resolve_mlx("mtp.fc_hidden", d)?,
+                attn_hc: HyperConnWeights {
+                    hc_norm: resolve(&format!("{p}.attn_hyper_connection.hc_norm.weight"))?,
+                    down: resolve_mlx(&format!("{p}.attn_hyper_connection.input_mix_weight_down"), hc_dim)?,
+                    block_inject: if files.has_tensor(&format!("{attn_bi_prefix}.weight")) {
+                        Some(resolve_mlx(&attn_bi_prefix, hc_dim)?)
+                    } else {
+                        None
+                    },
+                    up: resolve_mlx(&format!("{p}.attn_hyper_connection.input_mix_weight_up"), tc.hc_lowrank)?,
+                },
+                attn: QsaAttnWeights {
+                    q_proj: resolve_mlx(&format!("{p}.self_attn.q_proj"), d)?,
+                    k_proj: resolve_mlx(&format!("{p}.self_attn.k_proj"), d)?,
+                    v_proj: resolve_mlx(&format!("{p}.self_attn.v_proj"), d)?,
+                    o_proj: resolve_mlx(&format!("{p}.self_attn.o_proj"), qsa_q_dim)?,
+                    q_norm: resolve(&format!("{p}.self_attn.q_norm.weight"))?,
+                    k_norm: resolve(&format!("{p}.self_attn.k_norm.weight"))?,
+                    indexer_qk_proj: resolve_mlx(&format!("{p}.self_attn.indexer.index_qk_proj"), d)?,
+                    indexer_q_ln: resolve(&format!("{p}.self_attn.indexer.q_layernorm.weight"))?,
+                    indexer_k_ln: resolve(&format!("{p}.self_attn.indexer.k_layernorm.weight"))?,
+                },
+                mlp_hc: HyperConnWeights {
+                    hc_norm: resolve(&format!("{p}.mlp_hyper_connection.hc_norm.weight"))?,
+                    down: resolve_mlx(&format!("{p}.mlp_hyper_connection.input_mix_weight_down"), hc_dim)?,
+                    block_inject: if files.has_tensor(&format!("{mlp_bi_prefix}.weight")) {
+                        Some(resolve_mlx(&mlp_bi_prefix, hc_dim)?)
+                    } else {
+                        None
+                    },
+                    up: resolve_mlx(&format!("{p}.mlp_hyper_connection.input_mix_weight_up"), tc.hc_lowrank)?,
+                },
+                mlp: MoeWeights {
+                    router_gate: if files.has_tensor(&format!("{router_prefix}.scales")) {
+                        RouterGateWeight::Mlx(resolve_mlx(&router_prefix, d)?)
+                    } else {
+                        RouterGateWeight::Bf16(resolve(&format!("{router_prefix}.weight"))?)
+                    },
+                    switch_gate: resolve_mlx(&format!("{p}.mlp.switch_mlp.gate_proj"), d)?,
+                    switch_up: resolve_mlx(&format!("{p}.mlp.switch_mlp.up_proj"), d)?,
+                    switch_down: resolve_mlx(&format!("{p}.mlp.switch_mlp.down_proj"), tc.moe_intermediate_size)?,
+                    shared_gate_proj: resolve_mlx(&format!("{p}.mlp.shared_expert.gate_proj"), d)?,
+                    shared_up_proj: resolve_mlx(&format!("{p}.mlp.shared_expert.up_proj"), d)?,
+                    shared_down_proj: resolve_mlx(&format!("{p}.mlp.shared_expert.down_proj"), tc.shared_expert_intermediate_size)?,
+                    shared_expert_gate: resolve_mlx(&format!("{p}.mlp.shared_expert_gate"), d)?,
+                },
+                final_hc: HyperConnWeights {
+                    hc_norm: resolve("mtp.hyper_connection_mixer.hc_norm.weight")?,
+                    down: resolve_mlx("mtp.hyper_connection_mixer.input_mix_weight_down", hc_dim)?,
+                    block_inject: None,
+                    up: resolve_mlx("mtp.hyper_connection_mixer.input_mix_weight_up", tc.hc_lowrank)?,
+                },
+                norms_need_fold_one: files.mtp_norms_need_fold_one,
+            };
+            Some(Qwen4MtpState::allocate(
+                &ctx,
+                &files,
+                state_arena.max_context_tokens,
+                mtp_weights,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             ctx,
             shard_buffers,
@@ -975,6 +1124,7 @@ impl Qwen4MetalModel {
             final_hc,
             lm_head,
             layers,
+            mtp,
         })
     }
 
@@ -1218,6 +1368,854 @@ impl Qwen4MetalModel {
             prev = [prev[1], t];
         }
         self.state_arena.ple_prev_tokens = prev;
+
+        // 4. Trim MTP pending target hiddens/tokens cleanly to `guard.orig_pos + keep`!
+        if let Some(mtp) = self.mtp.as_mut() {
+            let new_seq = guard.orig_pos + keep;
+            if mtp.synced_pos <= new_seq && new_seq - mtp.synced_pos <= MAX_MTP_PENDING {
+                let target_pending = new_seq - mtp.synced_pos;
+                if target_pending <= mtp.pending_hiddens_len {
+                    mtp.pending_hiddens_len = target_pending;
+                    mtp.pending_tokens.truncate(target_pending.saturating_sub(1));
+                }
+            } else {
+                mtp.reset();
+            }
+        }
+    }
+
+    /// True if official Qwen4 Neural MTP speculative weights are loaded on GPU.
+    #[inline]
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// True if the MTP KV cache + pending target-hidden frontier is lockstep-synced with `state_arena.seq_pos`.
+    #[inline]
+    pub fn mtp_is_synced(&self) -> bool {
+        if let Some(mtp) = self.mtp.as_ref() {
+            self.state_arena.seq_pos > 0
+                && mtp.pending_hiddens_len >= 1
+                && mtp.synced_pos + mtp.pending_hiddens_len == self.state_arena.seq_pos
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly invalidate MTP KV sync (e.g. after restoring an L2/L3 snapshot that lacks MTP KV).
+    pub fn mtp_invalidate(&mut self) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset();
+        }
+    }
+
+    /// Run one Metal 4 forward pass of Qwen4's 1-layer Neural MTP head on `tokens` (`len = s <= MAX_MTP_CHUNK`)
+    /// paired with 8192-d multi-stream hidden states at `hidden_src` (offset in `hidden_buf`), writing into
+    /// MTP's QSA KV & Indexer caches at `pos_start..pos_start+s`.
+    /// When `emit_last_logits` is true, runs `mtp.final_hc` + `lm_head` on row `s - 1` (and GPU Argmax if `gpu_argmax`).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_raw(
+        &mut self,
+        tokens: &[u32],
+        hidden_from_pending: bool,
+        hidden_from_scratch_hyper_off: Option<usize>,
+        pos_start: usize,
+        emit_last_logits: bool,
+        gpu_argmax: bool,
+    ) -> Result<()> {
+        let s = tokens.len();
+        anyhow::ensure!((1..=MAX_MTP_CHUNK).contains(&s), "MTP chunk size {s} out of bounds");
+        let tc = self.files.config.text_config.clone();
+        let d = tc.hidden_size as u32;
+        let hc_count = tc.hc_count as u32;
+        let hc_dim = (tc.hc_count * tc.hidden_size) as u32;
+        let lowrank = tc.hc_lowrank as u32;
+        let eps = tc.rms_norm_eps;
+        let rope_theta = tc.effective_rope_theta();
+        let rotary_dim = tc.rotary_dim() as u32;
+        let kv_len_after = pos_start + s;
+        let use_sparse_qsa = kv_len_after > tc.indexer_budget;
+        let compress_ratio = tc.indexer_compress_ratio;
+        let block_topk = tc.indexer_budget / compress_ratio;
+        let prev_complete_blocks = pos_start / compress_ratio;
+        let new_complete_blocks = kv_len_after / compress_ratio;
+        let num_new_blocks = new_complete_blocks.saturating_sub(prev_complete_blocks);
+
+        self.scratch.token_ids.as_mut_slice::<u32>()[..s].copy_from_slice(tokens);
+
+        let mtp = self.mtp.as_ref().context("Qwen4 MTP weights not loaded")?;
+        let mw = &mtp.weights;
+        let fold_one = mw.norms_need_fold_one;
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = cb.computeCommandEncoder().expect("mtp computeCommandEncoder");
+
+        // 1. Embedding branch: `embed(tok)` -> `pre_fc_norm_embedding` -> `fc_embedding` -> `mtp_emb [s, 2048]`
+        encode_qwen4_embed_hc(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&self.scratch.token_ids),
+            self.mlx_weight(self.embed),
+            BufSlice::whole(&mtp.mtp_emb),
+            d,
+            1,
+            s as u32,
+        );
+        encode_qwen4_group_rms_norm(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_emb),
+            self.t_slice(mw.pre_fc_norm_embedding),
+            BufSlice::whole(&mtp.mtp_emb_norm),
+            d,
+            1,
+            eps,
+            fold_one,
+            s as u32,
+        );
+        encode_qwen4_matmul_mlx(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_emb_norm),
+            self.mlx_weight(mw.fc_embedding),
+            BufSlice::whole(&mtp.mtp_emb),
+            d,
+            d,
+            s as u32,
+        );
+
+        // 2. Hidden branch: `pre_fc_norm_hidden (8192)` -> `fc_hidden (applied per stream: s*4 rows!)` -> `+ broadcast(emb)`
+        let hidden_src = if let Some(off) = hidden_from_scratch_hyper_off {
+            BufSlice::at(&self.scratch.hyper, off)
+        } else if hidden_from_pending {
+            BufSlice::whole(&mtp.pending_hiddens)
+        } else {
+            BufSlice::whole(&mtp.mtp_hyper)
+        };
+        encode_qwen4_group_rms_norm(
+            &self.ctx,
+            &enc,
+            hidden_src,
+            self.t_slice(mw.pre_fc_norm_hidden),
+            BufSlice::whole(&mtp.mtp_hid_norm),
+            hc_dim,
+            1,
+            eps,
+            fold_one,
+            s as u32,
+        );
+        encode_qwen4_matmul_mlx(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_hid_norm),
+            self.mlx_weight(mw.fc_hidden),
+            BufSlice::whole(&mtp.mtp_hyper),
+            d,
+            d,
+            (s as u32) * hc_count,
+        );
+        encode_qwen4_mtp_add_embed_broadcast(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_hyper),
+            BufSlice::whole(&mtp.mtp_emb),
+            d,
+            hc_count,
+            s as u32,
+        );
+
+        // 3. MTP Layer 0 Pre-Attention Hyper-Connection
+        self.encode_hc_pre_at(
+            &enc,
+            &mw.attn_hc,
+            BufSlice::whole(&mtp.mtp_hyper),
+            true,
+            s as u32,
+            d,
+            hc_count,
+            lowrank,
+            eps,
+            fold_one,
+        );
+
+        // 4. MTP Layer 0 Full QSA Attention (reusing all optimized QSA kernels!)
+        let w = &mw.attn;
+        let q_gate_dim = (tc.num_attention_heads * tc.head_dim * 2) as u32;
+        let kv_dim = (tc.num_key_value_heads * tc.head_dim) as u32;
+        let q_out_dim = (tc.num_attention_heads * tc.head_dim) as u32;
+        let idx_qk_dim = ((tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim) as u32;
+
+        if s <= MAX_SPEC_VERIFY && w.q_proj.bits == 4 && w.q_proj.group_size == 64 {
+            encode_qwen4_matmul_mlx_q4_fused4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.mlx_weight(w.q_proj),
+                BufSlice::whole(&self.scratch.qkv_a),
+                q_gate_dim,
+                self.mlx_weight(w.k_proj),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                kv_dim,
+                self.mlx_weight(w.v_proj),
+                BufSlice::whole(&self.scratch.buf_512_b),
+                kv_dim,
+                self.mlx_weight(w.indexer_qk_proj),
+                BufSlice::whole(&self.scratch.idx_qk),
+                idx_qk_dim,
+                d,
+                s as u32,
+            );
+        } else {
+            encode_qwen4_matmul_mlx_q4_mma32x64_fused4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.mlx_weight(w.q_proj),
+                BufSlice::whole(&self.scratch.qkv_a),
+                q_gate_dim,
+                self.mlx_weight(w.k_proj),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                kv_dim,
+                self.mlx_weight(w.v_proj),
+                BufSlice::whole(&self.scratch.buf_512_b),
+                kv_dim,
+                self.mlx_weight(w.indexer_qk_proj),
+                BufSlice::whole(&self.scratch.idx_qk),
+                idx_qk_dim,
+                d,
+                s as u32,
+            );
+        }
+
+        let kv_k_slice = BufSlice::whole(&mtp.kv_k);
+        let kv_v_slice = BufSlice::whole(&mtp.kv_v);
+        let idx_raw_k_slice = BufSlice::whole(&mtp.idx_raw_k);
+        let idx_block_k_slice = BufSlice::whole(&mtp.idx_block_k);
+
+        if s == 1 && tc.head_dim == 256 && tc.indexer_head_dim == 128 {
+            encode_qwen4_qsa_prep_all_decode(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.qkv_a),
+                self.t_slice(w.q_norm),
+                BufSlice::whole(&self.scratch.buf_4k_a),
+                BufSlice::whole(&self.scratch.buf_4k_b),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.buf_512_b),
+                self.t_slice(w.k_norm),
+                kv_k_slice,
+                kv_v_slice,
+                BufSlice::whole(&self.scratch.idx_qk),
+                self.t_slice(w.indexer_q_ln),
+                BufSlice::whole(&self.scratch.idx_q),
+                idx_raw_k_slice,
+                tc.num_attention_heads as u32,
+                tc.num_key_value_heads as u32,
+                tc.head_dim as u32,
+                tc.indexer_n_heads as u32,
+                tc.indexer_head_dim as u32,
+                rotary_dim,
+                pos_start as u32,
+                rope_theta,
+                eps,
+                fold_one,
+            );
+        } else {
+            encode_qwen4_qsa_prep_q_gate(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.qkv_a),
+                self.t_slice(w.q_norm),
+                BufSlice::whole(&self.scratch.buf_4k_a),
+                BufSlice::whole(&self.scratch.buf_4k_b),
+                tc.num_attention_heads as u32,
+                tc.head_dim as u32,
+                rotary_dim,
+                pos_start as u32,
+                rope_theta,
+                eps,
+                fold_one,
+                s as u32,
+            );
+            encode_qwen4_qsa_prep_kv_store(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.buf_512_b),
+                self.t_slice(w.k_norm),
+                kv_k_slice,
+                kv_v_slice,
+                tc.num_key_value_heads as u32,
+                tc.head_dim as u32,
+                rotary_dim,
+                pos_start as u32,
+                rope_theta,
+                eps,
+                fold_one,
+                s as u32,
+            );
+            encode_qwen4_qsa_indexer_prep(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.idx_qk),
+                self.t_slice(w.indexer_q_ln),
+                BufSlice::whole(&self.scratch.idx_q),
+                idx_raw_k_slice,
+                tc.indexer_n_heads as u32,
+                tc.indexer_head_dim as u32,
+                rotary_dim,
+                pos_start as u32,
+                rope_theta,
+                eps,
+                fold_one,
+                s as u32,
+            );
+        }
+        if num_new_blocks > 0 {
+            encode_qwen4_qsa_indexer_compress_blocks(
+                &self.ctx,
+                &enc,
+                idx_raw_k_slice,
+                self.t_slice(w.indexer_k_ln),
+                idx_block_k_slice,
+                prev_complete_blocks as u32,
+                num_new_blocks as u32,
+                compress_ratio as u32,
+                tc.indexer_head_dim as u32,
+                rotary_dim,
+                rope_theta,
+                eps,
+                fold_one,
+            );
+        }
+
+        if !use_sparse_qsa {
+            if s == 1 && tc.head_dim == 256 && tc.num_attention_heads % 4 == 0 {
+                let dense_splits = if kv_len_after >= 512 { 16u32 } else { 8u32 };
+                encode_qwen4_qsa_attention_dense_splitk_gqa4(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.buf_4k_a),
+                    kv_k_slice,
+                    kv_v_slice,
+                    BufSlice::whole(&self.scratch.qsa_splitk_out),
+                    BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                    tc.num_attention_heads as u32,
+                    tc.num_key_value_heads as u32,
+                    tc.head_dim as u32,
+                    pos_start as u32,
+                    dense_splits,
+                );
+                encode_qwen4_qsa_splitk_reduce(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.qsa_splitk_out),
+                    BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                    BufSlice::whole(&self.scratch.buf_4k_b),
+                    BufSlice::whole(&self.scratch.buf_4k_c),
+                    tc.num_attention_heads as u32,
+                    tc.head_dim as u32,
+                    dense_splits,
+                );
+            } else {
+                encode_qwen4_qsa_attention_dense(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.buf_4k_a),
+                    BufSlice::whole(&self.scratch.buf_4k_b),
+                    kv_k_slice,
+                    kv_v_slice,
+                    BufSlice::whole(&self.scratch.buf_4k_c),
+                    tc.num_attention_heads as u32,
+                    tc.num_key_value_heads as u32,
+                    tc.head_dim as u32,
+                    pos_start as u32,
+                    s as u32,
+                );
+            }
+        } else {
+            let n_blocks = new_complete_blocks;
+            encode_qwen4_qsa_indexer_score_blocks(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.idx_q),
+                idx_block_k_slice,
+                BufSlice::whole(&self.scratch.idx_scores),
+                n_blocks as u32,
+                pos_start as u32,
+                compress_ratio as u32,
+                tc.indexer_n_heads as u32,
+                tc.indexer_head_dim as u32,
+                s as u32,
+            );
+            encode_qwen4_qsa_select_topk_blocks(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.idx_scores),
+                BufSlice::whole(&self.scratch.idx_selected_blocks),
+                n_blocks as u32,
+                pos_start as u32,
+                compress_ratio as u32,
+                block_topk as u32,
+                s as u32,
+            );
+            if s == 1 {
+                encode_qwen4_qsa_attention_sparse_splitk(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.buf_4k_a),
+                    kv_k_slice,
+                    kv_v_slice,
+                    BufSlice::whole(&self.scratch.idx_selected_blocks),
+                    BufSlice::whole(&self.scratch.qsa_splitk_out),
+                    BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                    tc.num_attention_heads as u32,
+                    tc.num_key_value_heads as u32,
+                    tc.head_dim as u32,
+                    pos_start as u32,
+                    block_topk as u32,
+                    compress_ratio as u32,
+                    QSA_SPLITK_SPLITS,
+                );
+                encode_qwen4_qsa_splitk_reduce(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.qsa_splitk_out),
+                    BufSlice::whole(&self.scratch.qsa_splitk_ml),
+                    BufSlice::whole(&self.scratch.buf_4k_b),
+                    BufSlice::whole(&self.scratch.buf_4k_c),
+                    tc.num_attention_heads as u32,
+                    tc.head_dim as u32,
+                    QSA_SPLITK_SPLITS,
+                );
+            } else {
+                encode_qwen4_qsa_attention_sparse(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.buf_4k_a),
+                    BufSlice::whole(&self.scratch.buf_4k_b),
+                    kv_k_slice,
+                    kv_v_slice,
+                    BufSlice::whole(&self.scratch.idx_selected_blocks),
+                    BufSlice::whole(&self.scratch.buf_4k_c),
+                    tc.num_attention_heads as u32,
+                    tc.num_key_value_heads as u32,
+                    tc.head_dim as u32,
+                    pos_start as u32,
+                    s as u32,
+                    block_topk as u32,
+                    compress_ratio as u32,
+                );
+            }
+        }
+
+        encode_qwen4_matmul_mlx(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&self.scratch.buf_4k_c),
+            self.mlx_weight(w.o_proj),
+            BufSlice::whole(&self.scratch.branch_out),
+            q_out_dim,
+            d,
+            s as u32,
+        );
+
+        // 5. Attn Residual Inject + Pre-MoE Hyper-Connection
+        encode_qwen4_hc_inject_residual(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_hyper),
+            BufSlice::whole(&self.scratch.branch_out),
+            BufSlice::whole(&self.scratch.hc_inject),
+            d,
+            hc_count,
+            s as u32,
+        );
+        self.encode_hc_pre_at(
+            &enc,
+            &mw.mlp_hc,
+            BufSlice::whole(&mtp.mtp_hyper),
+            true,
+            s as u32,
+            d,
+            hc_count,
+            lowrank,
+            eps,
+            fold_one,
+        );
+
+        // 6. MTP Layer 0 Sparse MoE + Shared Expert
+        let mlp = &mw.mlp;
+        let num_experts = tc.num_experts as u32;
+        let top_k = tc.num_experts_per_tok as u32;
+        let moe_inter = tc.moe_intermediate_size as u32;
+        let shared_inter = tc.shared_expert_intermediate_size as u32;
+        match mlp.router_gate {
+            RouterGateWeight::Bf16(rw) => encode_qwen4_matmul_bf16(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.t_slice(rw),
+                BufSlice::whole(&self.scratch.router_logits),
+                d,
+                num_experts,
+                s as u32,
+            ),
+            RouterGateWeight::Mlx(rw) => encode_qwen4_matmul_mlx(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.mlx_weight(rw),
+                BufSlice::whole(&self.scratch.router_logits),
+                d,
+                num_experts,
+                s as u32,
+            ),
+        }
+        if s == 1 {
+            encode_qwen4_switch_and_shared_gate_up_silu_from_router_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                BufSlice::whole(&self.scratch.router_logits),
+                self.mlx_weight(mlp.switch_gate),
+                self.mlx_weight(mlp.switch_up),
+                self.mlx_weight(mlp.shared_gate_proj),
+                self.mlx_weight(mlp.shared_up_proj),
+                self.mlx_weight(mlp.shared_expert_gate),
+                BufSlice::whole(&self.scratch.moe_inter),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.shared_gate),
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.topk_weights),
+                d,
+                moe_inter,
+                num_experts,
+                top_k,
+            );
+            encode_qwen4_switch_and_shared_down_accum_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.moe_inter),
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.topk_weights),
+                self.mlx_weight(mlp.switch_down),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.shared_gate),
+                self.mlx_weight(mlp.shared_down_proj),
+                BufSlice::whole(&self.scratch.branch_out),
+                moe_inter,
+                d,
+                top_k,
+                1,
+            );
+        } else if s <= MAX_SPEC_VERIFY {
+            encode_qwen4_moe_topk_softmax(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.router_logits),
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.topk_weights),
+                num_experts,
+                top_k,
+                s as u32,
+            );
+            encode_qwen4_switch_and_shared_gate_up_silu_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                BufSlice::whole(&self.scratch.topk_ids),
+                self.mlx_weight(mlp.switch_gate),
+                self.mlx_weight(mlp.switch_up),
+                self.mlx_weight(mlp.shared_gate_proj),
+                self.mlx_weight(mlp.shared_up_proj),
+                self.mlx_weight(mlp.shared_expert_gate),
+                BufSlice::whole(&self.scratch.moe_inter),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.shared_gate),
+                d,
+                moe_inter,
+                top_k,
+                s as u32,
+            );
+            encode_qwen4_switch_and_shared_down_accum_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.moe_inter),
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.topk_weights),
+                self.mlx_weight(mlp.switch_down),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.shared_gate),
+                self.mlx_weight(mlp.shared_down_proj),
+                BufSlice::whole(&self.scratch.branch_out),
+                moe_inter,
+                d,
+                top_k,
+                s as u32,
+            );
+        } else {
+            // Prefill grouped MMA MoE for `s in 9..=128`
+            encode_qwen4_moe_topk_softmax(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.router_logits),
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.topk_weights),
+                num_experts,
+                top_k,
+                s as u32,
+            );
+            let total_items = (s as u32) * top_k;
+            let max_tiles = total_items.min(num_experts + total_items / 32);
+            encode_qwen4_moe_build_expert_tiles(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.topk_ids),
+                BufSlice::whole(&self.scratch.moe_sorted_tok),
+                BufSlice::whole(&self.scratch.moe_sorted_slot),
+                BufSlice::whole(&self.scratch.moe_tile_meta),
+                BufSlice::whole(&self.scratch.moe_num_tiles),
+                num_experts,
+                top_k,
+                s as u32,
+            );
+            encode_qwen4_switch_moe_gate_up_silu_grouped_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                BufSlice::whole(&self.scratch.moe_sorted_tok),
+                BufSlice::whole(&self.scratch.moe_sorted_slot),
+                BufSlice::whole(&self.scratch.moe_tile_meta),
+                BufSlice::whole(&self.scratch.moe_num_tiles),
+                self.mlx_weight(mlp.switch_gate),
+                self.mlx_weight(mlp.switch_up),
+                BufSlice::whole(&self.scratch.moe_inter),
+                d,
+                moe_inter,
+                top_k,
+                max_tiles,
+            );
+            encode_qwen4_switch_moe_down_grouped_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.moe_inter),
+                BufSlice::whole(&self.scratch.topk_weights),
+                BufSlice::whole(&self.scratch.moe_sorted_tok),
+                BufSlice::whole(&self.scratch.moe_sorted_slot),
+                BufSlice::whole(&self.scratch.moe_tile_meta),
+                BufSlice::whole(&self.scratch.moe_num_tiles),
+                self.mlx_weight(mlp.switch_down),
+                BufSlice::whole(&self.scratch.moe_down_partials),
+                moe_inter,
+                d,
+                top_k,
+                max_tiles,
+            );
+            encode_qwen4_shared_gate_up_silu_mma64x32_q4(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.mlx_weight(mlp.shared_gate_proj),
+                self.mlx_weight(mlp.shared_up_proj),
+                self.mlx_weight(mlp.shared_expert_gate),
+                BufSlice::whole(&self.scratch.buf_512_a),
+                BufSlice::whole(&self.scratch.shared_gate),
+                d,
+                shared_inter,
+                s as u32,
+            );
+            encode_qwen4_matmul_mlx(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.buf_512_a),
+                self.mlx_weight(mlp.shared_down_proj),
+                BufSlice::whole(&self.scratch.shared_out),
+                shared_inter,
+                d,
+                s as u32,
+            );
+            encode_qwen4_moe_reduce_partials_and_shared(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.moe_down_partials),
+                BufSlice::whole(&self.scratch.shared_out),
+                BufSlice::whole(&self.scratch.shared_gate),
+                BufSlice::whole(&self.scratch.branch_out),
+                d,
+                top_k,
+                s as u32,
+            );
+        }
+
+        // 7. MoE Residual Inject into `mtp_hyper` -> `multi_hidden` ready for next draft step!
+        encode_qwen4_hc_inject_residual(
+            &self.ctx,
+            &enc,
+            BufSlice::whole(&mtp.mtp_hyper),
+            BufSlice::whole(&self.scratch.branch_out),
+            BufSlice::whole(&self.scratch.hc_inject),
+            d,
+            hc_count,
+            s as u32,
+        );
+
+        // 8. Optional Final Mixer + LM Head + GPU Argmax on row `s - 1`
+        if emit_last_logits {
+            let last_off = (s - 1) * (hc_dim as usize) * 4;
+            self.encode_hc_pre_at(
+                &enc,
+                &mw.final_hc,
+                BufSlice::at(&mtp.mtp_hyper, last_off),
+                false,
+                1,
+                d,
+                hc_count,
+                lowrank,
+                eps,
+                fold_one,
+            );
+            // If `s > 1`, move row `s - 1` of `mtp_hyper` to row `0` so step `1` reads offset `0`!
+            if s > 1 {
+                encode_qwen4_copy_f32(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::at(&mtp.mtp_hyper, last_off),
+                    BufSlice::whole(&mtp.mtp_hyper),
+                    hc_dim as usize,
+                );
+            }
+            let vocab = tc.vocab_size as u32;
+            encode_qwen4_matmul_mlx(
+                &self.ctx,
+                &enc,
+                BufSlice::whole(&self.scratch.x_mixed),
+                self.mlx_weight(self.lm_head),
+                BufSlice::whole(&self.scratch.logits),
+                d,
+                vocab,
+                1,
+            );
+            if gpu_argmax {
+                encode_qwen4_argmax_f32(
+                    &self.ctx,
+                    &enc,
+                    BufSlice::whole(&self.scratch.logits),
+                    BufSlice::whole(&self.scratch.argmax_part_val),
+                    BufSlice::whole(&self.scratch.argmax_part_id),
+                    BufSlice::whole(&self.scratch.argmax_part_nan),
+                    BufSlice::whole(&self.scratch.argmax_out),
+                    vocab,
+                );
+            }
+        }
+
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    /// Sync all pending target hidden states + `next_tok` into Qwen4's Neural MTP KV cache,
+    /// then draft `k_draft` look-ahead tokens (`1..=7`) via GPU Argmax (`~1.6 ms/tok`)!
+    pub fn mtp_sync_and_draft_argmax(
+        &mut self,
+        next_tok: u32,
+        k_draft: usize,
+    ) -> Result<Vec<(u32, f32, bool)>> {
+        anyhow::ensure!(self.mtp_is_synced(), "MTP state not synced with target seq_pos");
+        anyhow::ensure!((1..=MAX_SPEC_VERIFY - 1).contains(&k_draft));
+
+        let (sync_pos, sync_tokens) = {
+            let mtp = self.mtp.as_ref().unwrap();
+            let mut toks = mtp.pending_tokens.clone();
+            toks.push(next_tok);
+            debug_assert_eq!(toks.len(), mtp.pending_hiddens_len);
+            (mtp.synced_pos, toks)
+        };
+        let sync_len = sync_tokens.len();
+
+        // Step 0: Sync pending target hiddens + next_tok into MTP KV (`sync_pos..sync_pos+sync_len`) AND get draft_0!
+        self.mtp_forward_raw(&sync_tokens, true, None, sync_pos, true, true)?;
+        let res = self.scratch.argmax_out.as_slice::<u32>();
+        let d0 = (res[0], f32::from_bits(res[1]), res[2] != 0);
+
+        let new_synced_pos = sync_pos + sync_len;
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.synced_pos = new_synced_pos;
+            mtp.pending_hiddens_len = 0;
+            mtp.pending_tokens.clear();
+        }
+
+        let mut drafts = Vec::with_capacity(k_draft);
+        drafts.push(d0);
+
+        // Steps 1..k_draft: autoregressive 1-layer MTP steps using MTP's own `mtp_hyper[0]` (auto-rewound after!)
+        let mut prev_tok = d0.0;
+        for step in 1..k_draft {
+            let pos = new_synced_pos + step - 1;
+            if pos >= self.state_arena.max_context_tokens {
+                break;
+            }
+            self.mtp_forward_raw(&[prev_tok], false, None, pos, true, true)?;
+            let res = self.scratch.argmax_out.as_slice::<u32>();
+            let di = (res[0], f32::from_bits(res[1]), res[2] != 0);
+            drafts.push(di);
+            prev_tok = di.0;
+        }
+        // `mtp.synced_pos` remains `new_synced_pos` (append-only QSA KV slots >= new_synced_pos are simply overwritten!)
+        Ok(drafts)
+    }
+
+    /// Sync pending target hidden states + `next_tok` into Qwen4's Neural MTP KV cache,
+    /// then draft `k_draft` tokens using caller-supplied sampler `sample_fn(logits) -> (tok, prob)`
+    /// for 100% lossless Leviathan rejection sampling when `temperature > 0`!
+    pub fn mtp_sync_and_draft_sampled(
+        &mut self,
+        next_tok: u32,
+        k_draft: usize,
+        mut sample_fn: impl FnMut(&[f32]) -> (u32, f32),
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        anyhow::ensure!(self.mtp_is_synced(), "MTP state not synced with target seq_pos");
+        anyhow::ensure!((1..=MAX_SPEC_VERIFY - 1).contains(&k_draft));
+        let vocab = self.files.config.text_config.vocab_size;
+
+        let (sync_pos, sync_tokens) = {
+            let mtp = self.mtp.as_ref().unwrap();
+            let mut toks = mtp.pending_tokens.clone();
+            toks.push(next_tok);
+            (mtp.synced_pos, toks)
+        };
+        let sync_len = sync_tokens.len();
+
+        self.mtp_forward_raw(&sync_tokens, true, None, sync_pos, true, false)?;
+        let (tok0, prob0) = sample_fn(&self.scratch.logits.as_slice::<f32>()[..vocab]);
+
+        let new_synced_pos = sync_pos + sync_len;
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.synced_pos = new_synced_pos;
+            mtp.pending_hiddens_len = 0;
+            mtp.pending_tokens.clear();
+        }
+
+        let mut toks = Vec::with_capacity(k_draft);
+        let mut probs = Vec::with_capacity(k_draft);
+        toks.push(tok0);
+        probs.push(prob0);
+
+        let mut prev_tok = tok0;
+        for step in 1..k_draft {
+            let pos = new_synced_pos + step - 1;
+            if pos >= self.state_arena.max_context_tokens {
+                break;
+            }
+            self.mtp_forward_raw(&[prev_tok], false, None, pos, true, false)?;
+            let (ti, pi) = sample_fn(&self.scratch.logits.as_slice::<f32>()[..vocab]);
+            toks.push(ti);
+            probs.push(pi);
+            prev_tok = ti;
+        }
+        Ok((toks, probs))
     }
 
     fn forward_chunk(&mut self, chunk: &[u32], logits_mode: LogitsMode) -> Result<Vec<f32>> {
@@ -2740,6 +3738,119 @@ impl Qwen4MetalModel {
         };
 
         self.state_arena.seq_pos = kv_len_after;
+
+        // 6. Keep optional Qwen4 Neural MTP KV cache & pending target-hidden frontier lockstep-synced!
+        if self.mtp.is_some() {
+            let hc_elems = hc_dim as usize;
+            if pos_start == 0 {
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset();
+                }
+            }
+            if !save_spec_rollback && s >= 2 {
+                // Prefill chunk: flush any prior pending frontier + ingest `(chunk[1..s], hyper[0..s-1])` in <=128-tok batches!
+                let can_continue = {
+                    let mtp = self.mtp.as_ref().unwrap();
+                    pos_start == 0
+                        || (mtp.pending_hiddens_len >= 1
+                            && mtp.synced_pos + mtp.pending_hiddens_len == pos_start)
+                };
+                if can_continue {
+                    // First flush any existing pending hiddens using `chunk[0]` as the look-ahead token
+                    let flush_prev = {
+                        let mtp = self.mtp.as_ref().unwrap();
+                        if mtp.pending_hiddens_len >= 1 {
+                            let mut toks = mtp.pending_tokens.clone();
+                            toks.push(chunk[0]);
+                            Some((mtp.synced_pos, toks))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((sp, toks)) = flush_prev {
+                        let n_fl = toks.len();
+                        self.mtp_forward_raw(&toks, true, None, sp, false, false)?;
+                        let mtp = self.mtp.as_mut().unwrap();
+                        mtp.synced_pos = sp + n_fl;
+                        mtp.pending_hiddens_len = 0;
+                        mtp.pending_tokens.clear();
+                    }
+                    // Now ingest `chunk[1..s]` paired with `self.scratch.hyper[0..s-1]` in `MAX_MTP_CHUNK` chunks
+                    let n_pairs = s - 1;
+                    let mut off = 0usize;
+                    while off < n_pairs {
+                        let len = (n_pairs - off).min(MAX_MTP_CHUNK);
+                        let h_byte_off = off * hc_elems * 4;
+                        self.mtp_forward_raw(
+                            &chunk[1 + off..1 + off + len],
+                            false,
+                            Some(h_byte_off),
+                            pos_start + off,
+                            false,
+                            false,
+                        )?;
+                        off += len;
+                    }
+                    // Save final row `hyper[s - 1]` as the new 1-row pending frontier at `pos_start + s - 1`
+                    let mtp = self.mtp.as_mut().unwrap();
+                    let src = &self.scratch.hyper.as_slice::<f32>()[(s - 1) * hc_elems..s * hc_elems];
+                    mtp.pending_hiddens.as_mut_slice::<f32>()[..hc_elems].copy_from_slice(src);
+                    mtp.synced_pos = pos_start + s - 1;
+                    mtp.pending_hiddens_len = 1;
+                    mtp.pending_tokens.clear();
+                } else if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset();
+                }
+            } else {
+                // Small decode (`s == 1`) or speculative verify (`save_spec_rollback`, `s in 2..=8`):
+                // append `s` target `multi_hidden` rows into `mtp.pending_hiddens` (<0.01 ms UMA memcpy!).
+                let need_flush = {
+                    let mtp = self.mtp.as_ref().unwrap();
+                    let aligned = (pos_start == 0 && mtp.synced_pos == 0 && mtp.pending_hiddens_len == 0)
+                        || (mtp.synced_pos + mtp.pending_hiddens_len == pos_start);
+                    if !aligned {
+                        None
+                    } else if mtp.pending_hiddens_len + s > MAX_MTP_PENDING && mtp.pending_hiddens_len >= 1 {
+                        let mut toks = mtp.pending_tokens.clone();
+                        toks.push(chunk[0]);
+                        Some((true, mtp.synced_pos, toks))
+                    } else {
+                        Some((false, 0, Vec::new()))
+                    }
+                };
+                match need_flush {
+                    None => {
+                        if let Some(mtp) = self.mtp.as_mut() {
+                            mtp.reset();
+                        }
+                    }
+                    Some((do_flush, sp, toks)) => {
+                        if do_flush {
+                            let n_fl = toks.len();
+                            self.mtp_forward_raw(&toks, true, None, sp, false, false)?;
+                            let mtp = self.mtp.as_mut().unwrap();
+                            mtp.synced_pos = sp + n_fl;
+                            mtp.pending_hiddens_len = 0;
+                            mtp.pending_tokens.clear();
+                        }
+                        let mtp = self.mtp.as_mut().unwrap();
+                        let prev_len = mtp.pending_hiddens_len;
+                        if prev_len > 0 {
+                            mtp.pending_tokens.push(chunk[0]);
+                        }
+                        if s > 1 {
+                            mtp.pending_tokens.extend_from_slice(&chunk[1..s]);
+                        }
+                        let dst_start = prev_len * hc_elems;
+                        let src = &self.scratch.hyper.as_slice::<f32>()[..s * hc_elems];
+                        mtp.pending_hiddens.as_mut_slice::<f32>()[dst_start..dst_start + s * hc_elems]
+                            .copy_from_slice(src);
+                        mtp.pending_hiddens_len = prev_len + s;
+                    }
+                }
+            }
+        }
+
         Ok(out_logits)
     }
 

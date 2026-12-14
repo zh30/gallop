@@ -8138,3 +8138,23 @@ kernel void qwen4_moe_reduce_partials_f32_and_shared(
     }
     branch_out[ulong(s) * ulong(v_dim) + ulong(vi)] = acc;
 }
+
+// MTP Fusion Broadcast Add: `hyper[s, c, d] += emb[s, d]` for `c in 0..hc_count` (vectorized float4!)
+// Grid: (ceil((hidden_size / 4) / 256), hc_count, seq_len), TG: (256, 1, 1)
+kernel void qwen4_mtp_add_embed_broadcast_f32(
+    device float4* hyper [[buffer(0)]],
+    device const float4* emb [[buffer(1)]],
+    constant uint& hidden_size [[buffer(2)]],
+    constant uint& hc_count [[buffer(3)]],
+    constant uint& seq_len [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint v_dim = hidden_size >> 2;
+    uint vi = gid.x;
+    uint c = gid.y;
+    uint s = gid.z;
+    if (vi >= v_dim || c >= hc_count || s >= seq_len) return;
+    ulong h_idx = (ulong(s) * ulong(hc_count) + ulong(c)) * ulong(v_dim) + ulong(vi);
+    ulong e_idx = ulong(s) * ulong(v_dim) + ulong(vi);
+    hyper[h_idx] += emb[e_idx];
+}

@@ -2725,6 +2725,31 @@ pub fn encode_qwen4_moe_reduce_partials_and_shared(
     }
 }
 
+pub fn encode_qwen4_mtp_add_embed_broadcast(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    hyper: BufSlice<'_>,
+    emb: BufSlice<'_>,
+    hidden_size: u32,
+    hc_count: u32,
+    seq_len: u32,
+) {
+    let pso = ctx.pipeline("qwen4_mtp_add_embed_broadcast_f32");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, hyper, 0);
+        bind_slice(enc, emb, 1);
+        set_u32(enc, hidden_size, 2);
+        set_u32(enc, hc_count, 3);
+        set_u32(enc, seq_len, 4);
+        let gx = ((hidden_size as usize) / 4).div_ceil(256);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            sz(gx, hc_count as usize, seq_len as usize),
+            sz(256, 1, 1),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
