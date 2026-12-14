@@ -2725,6 +2725,32 @@ pub fn encode_qwen4_moe_reduce_partials_and_shared(
     }
 }
 
+pub fn encode_qwen4_mtp_add_embed_broadcast(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    hyper: BufSlice<'_>,
+    emb: BufSlice<'_>,
+    hidden_size: u32,
+    hc_count: u32,
+    seq_len: u32,
+) {
+    assert_eq!(hidden_size % 4, 0, "hidden_size must be divisible by 4 for float4 broadcast add");
+    let pso = ctx.pipeline("qwen4_mtp_add_embed_broadcast_f32");
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, hyper, 0);
+        bind_slice(enc, emb, 1);
+        set_u32(enc, hidden_size, 2);
+        set_u32(enc, hc_count, 3);
+        set_u32(enc, seq_len, 4);
+        let gx = ((hidden_size as usize) / 4).div_ceil(256);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            sz(gx, hc_count as usize, seq_len as usize),
+            sz(256, 1, 1),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3741,5 +3767,53 @@ mod tests {
         }
         eprintln!("MoE errs (zero-mean): inter={inter_err:.6}, partials={part_err:.6}, final={moe_err:.6}, num_tiles={}", num_tiles.as_slice::<u32>()[0]);
         assert!(moe_err < 1e-1, "grouped Switch-MoE max_err={moe_err}");
+    }
+
+    #[test]
+    fn test_qwen4_mtp_add_embed_broadcast_parity() {
+        let ctx = MetalContext::new().expect("MetalContext");
+        let hidden_size = 2048usize;
+        let hc_count = 4usize;
+        let seq_len = 5usize;
+
+        let mut hyper_buf = ctx.alloc_buffer(seq_len * hc_count * hidden_size * 4).unwrap();
+        let mut emb_buf = ctx.alloc_buffer(seq_len * hidden_size * 4).unwrap();
+
+        let mut hyper_ref = vec![0.0f32; seq_len * hc_count * hidden_size];
+        let mut emb_ref = vec![0.0f32; seq_len * hidden_size];
+        for (i, v) in hyper_ref.iter_mut().enumerate() {
+            *v = ((i % 29) as f32 - 14.0) * 0.07;
+        }
+        for (i, v) in emb_ref.iter_mut().enumerate() {
+            *v = ((i % 23) as f32 - 11.0) * 0.11;
+        }
+        hyper_buf.as_mut_slice::<f32>().copy_from_slice(&hyper_ref);
+        emb_buf.as_mut_slice::<f32>().copy_from_slice(&emb_ref);
+
+        run_once(&ctx, |enc| {
+            encode_qwen4_mtp_add_embed_broadcast(
+                &ctx,
+                enc,
+                BufSlice::whole(&hyper_buf),
+                BufSlice::whole(&emb_buf),
+                hidden_size as u32,
+                hc_count as u32,
+                seq_len as u32,
+            );
+        });
+
+        let got = hyper_buf.as_slice::<f32>();
+        let mut max_err = 0.0f32;
+        for s in 0..seq_len {
+            for c in 0..hc_count {
+                for d in 0..hidden_size {
+                    let h_idx = (s * hc_count + c) * hidden_size + d;
+                    let e_idx = s * hidden_size + d;
+                    let expected = hyper_ref[h_idx] + emb_ref[e_idx];
+                    max_err = max_err.max((got[h_idx] - expected).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-6, "MTP embed broadcast max_err={max_err}");
     }
 }

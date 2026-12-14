@@ -218,8 +218,18 @@ pub fn verify_speculative_block_exact(
 /// 50x faster thresholded temperature sampler (runs ~100 exp() instead of 201,024 exp()!).
 /// Tokens with `(x - max) / T < -18.0` have probability `< 1.5e-8` and are skipped with zero heap blowup.
 pub fn sample_temperature_fast(logits: &[f32], temperature: f32, rng: &mut impl Rng) -> u32 {
+    sample_temperature_with_prob(logits, temperature, rng).0
+}
+
+/// Thresholded temperature sampler returning `(token_id, probability)` for exact lossless
+/// rejection sampling with neural draft models (Qwen4 MTP / DSpark).
+pub fn sample_temperature_with_prob(
+    logits: &[f32],
+    temperature: f32,
+    rng: &mut impl Rng,
+) -> (u32, f32) {
     if temperature <= 1e-6 {
-        return argmax(logits);
+        return (argmax(logits), 1.0);
     }
     let inv_t = 1.0f32 / temperature;
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -234,16 +244,18 @@ pub fn sample_temperature_fast(logits: &[f32], temperature: f32, rng: &mut impl 
         }
     }
     if sum <= 0.0 || cands.is_empty() {
-        return argmax(logits);
+        return (argmax(logits), 1.0);
     }
+    let inv_sum = 1.0f32 / sum;
     let mut r: f32 = rng.random::<f32>() * sum;
     for &(id, w) in &cands {
         r -= w;
         if r <= 0.0 {
-            return id;
+            return (id, (w * inv_sum).clamp(1e-12, 1.0));
         }
     }
-    cands.last().map(|x| x.0).unwrap_or(0)
+    let (id, w) = cands.last().copied().unwrap_or((0, 1.0));
+    (id, (w * inv_sum).clamp(1e-12, 1.0))
 }
 
 fn sparse_softmax_with_prob(logits: &[f32], inv_t: f32, target_tok: usize) -> (f32, Vec<(u32, f32)>) {
