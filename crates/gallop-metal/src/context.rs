@@ -12,6 +12,7 @@ use thiserror::Error;
 
 const INKLING2_MSL_SOURCE: &str = include_str!("../shaders/inkling2_kernels.metal");
 const QWEN4_MSL_SOURCE: &str = include_str!("../shaders/qwen4_kernels.metal");
+const GLIMMER_MSL_SOURCE: &str = include_str!("../shaders/glimmer_kernels.metal");
 
 #[derive(Debug, Error)]
 pub enum MetalError {
@@ -301,6 +302,42 @@ impl MetalContext {
         for name in qwen4_kernel_names {
             let fn_name = NSString::from_str(name);
             let func = qwen4_library
+                .newFunctionWithName(&fn_name)
+                .ok_or_else(|| MetalError::MissingFunction(name.to_string()))?;
+            let pso = device
+                .newComputePipelineStateWithFunction_error(&func)
+                .map_err(|e| {
+                    MetalError::PipelineCreation(
+                        name.to_string(),
+                        e.localizedDescription().to_string(),
+                    )
+                })?;
+            pipelines.insert(name.to_string(), pso);
+        }
+
+        let glimmer_src = NSString::from_str(GLIMMER_MSL_SOURCE);
+        let glimmer_opts = MTLCompileOptions::new();
+        let glimmer_library = device
+            .newLibraryWithSource_options_error(&glimmer_src, Some(&glimmer_opts))
+            .map_err(|e| {
+                MetalError::ShaderCompile(format!("glimmer: {}", e.localizedDescription()))
+            })?;
+        let glimmer_kernel_names = [
+            "glimmer_embed_frac_q4_f32",
+            "glimmer_dynamic_quant_int8_f32",
+            "glimmer_matmul_frac_q4_f32",
+            "glimmer_rms_norm_f32",
+            "glimmer_silu_mul_f32",
+            "glimmer_add_inplace_f32",
+            "glimmer_sigmoid_gate_mul_f32",
+            "glimmer_rope_gqa_f32",
+            "glimmer_gqa_decode_attn_f32",
+            "glimmer_logit_softcapping_f32",
+            "glimmer_argmax_f32",
+        ];
+        for name in glimmer_kernel_names {
+            let fn_name = NSString::from_str(name);
+            let func = glimmer_library
                 .newFunctionWithName(&fn_name)
                 .ok_or_else(|| MetalError::MissingFunction(name.to_string()))?;
             let pso = device

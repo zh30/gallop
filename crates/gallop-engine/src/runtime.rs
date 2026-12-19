@@ -8,6 +8,9 @@ use crate::chat_protocol::{
 use crate::dspark::DsparkMetalModel;
 use crate::model::{Inkling2MetalModel, LogitsMode, SwaConvCheckpoint};
 use crate::qwen4_cache::{compute_qwen4_model_fingerprint, Qwen4PrefixCache};
+use crate::glimmer_chat_protocol::{render_glimmer_prompt, GlimmerStreamParser, GLIMMER_EOS_ID};
+use crate::glimmer_dflash2::GlimmerDflash2Engine;
+use crate::glimmer_model::GlimmerMetalModel;
 use crate::qwen4_chat_protocol::{render_qwen4_prompt, Qwen4StreamParser};
 use crate::qwen4_model::{
     Qwen4FullPrefixSnapshot, Qwen4MetalModel, Qwen4StateCheckpoint, MAX_SPEC_VERIFY,
@@ -25,8 +28,8 @@ use gallop_protocol::{
     ModelArchitecture, ModelDescriptor, ReasoningEffort, StopCondition, TelemetrySnapshot,
 };
 use gallop_weights::{
-    detect_model_architecture, discover_local_models, DetectedArchitecture, Inkling2ModelFiles,
-    Qwen4ModelFiles,
+    detect_model_architecture, discover_local_models, DetectedArchitecture, GlimmerModelFiles,
+    Inkling2ModelFiles, Qwen4ModelFiles,
 };
 use parking_lot::{Mutex, RwLock};
 use rand::SeedableRng;
@@ -69,6 +72,8 @@ struct PreflightState {
 const INKLING2_ACTIVE_BYTES_PER_DECODE: f64 = 4.04e9;
 /// Active bytes read per B=1 decode step for Qwen4-35B-A3B 4-bit (~3B active params × 0.56 B/param + LM head + DeltaNet/QSA state ≈ 2.25 GB).
 const QWEN4_ACTIVE_BYTES_PER_DECODE: f64 = 2.25e9;
+/// Active bytes read per B=1 decode for Muse Glimmer 1.5 30B INT4 dense (~12.5 GiB order-of-magnitude).
+const GLIMMER_ACTIVE_BYTES_PER_DECODE: f64 = 1.25e10;
 
 pub struct HardwareInfo {
     pub gpu_name: String,
@@ -157,6 +162,9 @@ struct RuntimeInner {
     model: Option<Inkling2MetalModel>,
     /// Native Qwen4-35B-A3B Metal 4 model (mutually exclusive with `model` to stay cleanly inside 64GB UMA).
     qwen4_model: Option<Qwen4MetalModel>,
+    /// Muse Glimmer 1.5 30B INT4 text model (mutually exclusive with Inkling/Qwen4).
+    glimmer_model: Option<GlimmerMetalModel>,
+    glimmer_dflash: GlimmerDflash2Engine,
     /// Compact L1 recurrent state checkpoints for Qwen4 multi-turn prefix reuse (~63 MiB each).
     qwen4_checkpoints: Vec<Qwen4StateCheckpoint>,
     /// L2 UMA + L3 NVMe persistent prefix cache for Qwen4-35B-A3B (survives restarts & hot-swaps!).
@@ -193,6 +201,7 @@ fn map_arch(a: DetectedArchitecture) -> ModelArchitecture {
     match a {
         DetectedArchitecture::Inkling2Mini => ModelArchitecture::Inkling2Mini,
         DetectedArchitecture::Qwen4Moe => ModelArchitecture::Qwen4Moe,
+        DetectedArchitecture::MuseGlimmer15 => ModelArchitecture::MuseGlimmer15,
     }
 }
 
@@ -246,6 +255,7 @@ impl GallopRuntime {
 
         let initial_max_ctx = config.max_context_tokens;
         let initial_effort = config.default_reasoning_effort;
+        let enable_spec = config.enable_dspark;
         let available_models = scan_model_descriptors(None);
         let initial_inner = RuntimeInner {
             config,
@@ -257,6 +267,8 @@ impl GallopRuntime {
             available_models,
             model: None,
             qwen4_model: None,
+            glimmer_model: None,
+            glimmer_dflash: GlimmerDflash2Engine::new(enable_spec),
             qwen4_checkpoints: Vec::new(),
             qwen4_cache: Qwen4PrefixCache::new(Qwen4PrefixCache::default_cache_dir()),
             dspark_model: None,
@@ -315,6 +327,14 @@ impl GallopRuntime {
                     (q.scratch.total_bytes() as u64) / (1024 * 1024),
                     q.files.ple_mmap_mib(),
                 )
+            } else if let Some(gl) = &g.glimmer_model {
+                (
+                    gl.files.gpu_weights_mib(),
+                    0u64,
+                    (gl.kv.total_kv_bytes() as u64) / (1024 * 1024),
+                    (gl.scratch_total_bytes() as u64) / (1024 * 1024),
+                    0u64,
+                )
             } else {
                 (0, 0, 0, 0, 0)
             };
@@ -337,6 +357,7 @@ impl GallopRuntime {
 
         let active_bytes_per_decode = match g.active_architecture {
             Some(ModelArchitecture::Qwen4Moe) => QWEN4_ACTIVE_BYTES_PER_DECODE,
+            Some(ModelArchitecture::MuseGlimmer15) => GLIMMER_ACTIVE_BYTES_PER_DECODE,
             _ => INKLING2_ACTIVE_BYTES_PER_DECODE,
         };
         let effective_bandwidth_gbs =
@@ -510,6 +531,7 @@ impl GallopRuntime {
             }
             g.model = None;
             g.qwen4_model = None;
+            g.glimmer_model = None;
             g.qwen4_checkpoints.clear();
             g.dspark_model = None;
             g.dspark_synced = false;
@@ -702,6 +724,65 @@ impl GallopRuntime {
                 self.publish_telemetry(&g);
                 Ok(())
             }
+            DetectedArchitecture::MuseGlimmer15 => {
+                let files = match GlimmerModelFiles::open_text_only(&model_dir) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut g = self.inner.lock();
+                        g.state = EngineState::Error;
+                        g.status_message = format!("Glimmer weight load failed: {e}");
+                        self.publish_telemetry(&g);
+                        return Err(e.into());
+                    }
+                };
+                let prompt_media = std::fs::read_to_string(&files.chat_template_path).ok();
+                let _ = prompt_media;
+                let tokenizer = Tokenizer::from_file(&files.tokenizer_path)
+                    .map_err(|e| anyhow::anyhow!("failed loading Glimmer tokenizer.json: {e}"))?;
+                let gpu_gib = files.gpu_weights_mib() as f32 / 1024.0;
+                let glimmer_model = GlimmerMetalModel::load(self.metal.clone(), files, max_ctx)?;
+                let actual_max_ctx = glimmer_model.kv.max_context_tokens;
+                let tok_arc = Arc::new(tokenizer.clone());
+
+                let mut g = self.inner.lock();
+                g.dspark = DsparkTracker::new(false, false);
+                g.dspark_model = None;
+                g.dspark_synced = false;
+                g.model = None;
+                g.qwen4_model = None;
+                g.glimmer_model = Some(glimmer_model);
+                g.glimmer_dflash =
+                    GlimmerDflash2Engine::new(g.config.enable_dspark);
+                g.tokenizer = Some(tokenizer);
+                g.tok_end_message = Some(GLIMMER_EOS_ID);
+                g.tok_msg_user = None;
+                g.live_seq_tokens.clear();
+                g.available_models = scan_model_descriptors(Some(&model_dir));
+                let active_desc = g.available_models.iter().find(|m| m.is_active).cloned();
+                g.active_model_id = active_desc
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "muse-glimmer-1.5-30b-int4".into());
+                g.active_model_name = active_desc
+                    .as_ref()
+                    .map(|m| m.display_name.clone())
+                    .unwrap_or_else(|| "Muse Glimmer 1.5 30B INT4".into());
+                g.active_architecture = Some(ModelArchitecture::MuseGlimmer15);
+                g.state = EngineState::Ready;
+                g.status_message = format!(
+                    "Muse Glimmer 1.5 INT4 ready (GPU LM shards: {gpu_gib:.1} GiB, text-only, MaxCtx: {}K)",
+                    actual_max_ctx / 1024
+                );
+                {
+                    let mut pf = self.preflight.write();
+                    pf.tokenizer = Some(tok_arc);
+                    pf.architecture = Some(ModelArchitecture::MuseGlimmer15);
+                    pf.max_context_tokens = actual_max_ctx;
+                    pf.default_effort = default_effort;
+                }
+                self.publish_telemetry(&g);
+                Ok(())
+            }
         }
     }
 
@@ -714,11 +795,15 @@ impl GallopRuntime {
             q.state_arena.zeroize_all();
             q.mtp_zeroize();
         }
+        if let Some(gl) = g.glimmer_model.as_mut() {
+            gl.kv.reset_and_zeroize();
+        }
         if let Some(dm) = g.dspark_model.as_mut() {
             dm.reset();
         }
         g.model = None;
         g.qwen4_model = None;
+        g.glimmer_model = None;
         g.qwen4_checkpoints.clear();
         g.dspark_model = None;
         g.dspark_synced = false;
@@ -789,6 +874,7 @@ impl GallopRuntime {
         let tokenizer = tok_arc.ok_or(PreflightError::ModelNotLoaded)?;
         let prompt_str = match arch {
             Some(ModelArchitecture::Qwen4Moe) => render_qwen4_prompt(req, default_effort).0,
+            Some(ModelArchitecture::MuseGlimmer15) => render_glimmer_prompt(req, default_effort),
             _ => render_inkling2_prompt(req, default_effort),
         };
         let encoding = tokenizer
@@ -820,6 +906,7 @@ impl GallopRuntime {
         let tokenizer = tok_arc.ok_or(PreflightError::ModelNotLoaded)?;
         let prompt_str = match arch {
             Some(ModelArchitecture::Qwen4Moe) => render_qwen4_prompt(req, default_effort).0,
+            Some(ModelArchitecture::MuseGlimmer15) => render_glimmer_prompt(req, default_effort),
             _ => render_inkling2_prompt(req, default_effort),
         };
         let encoding = tokenizer
@@ -920,6 +1007,9 @@ impl GallopRuntime {
         }
         if g.qwen4_model.is_some() {
             return self.generate_chat_qwen4(&mut g, req, on_prefill_done, on_event, is_cancelled);
+        }
+        if g.glimmer_model.is_some() {
+            return self.generate_chat_glimmer(&mut g, req, on_prefill_done, on_event, is_cancelled);
         }
         let default_effort = g.config.default_reasoning_effort;
         let prompt_str = render_inkling2_prompt(req, default_effort);
@@ -2512,4 +2602,159 @@ impl GallopRuntime {
 
         result
     }
+
+    fn generate_chat_glimmer<P, F, C>(
+        &self,
+        g: &mut RuntimeInner,
+        req: &ChatCompletionRequest,
+        mut on_prefill_done: P,
+        mut on_event: F,
+        is_cancelled: C,
+    ) -> Result<GenerationSummary>
+    where
+        P: FnMut(PrefillReport),
+        F: FnMut(ParsedStreamEvent),
+        C: Fn() -> bool,
+    {
+        use crate::model::LogitsMode;
+        use crate::speculator::sample_temperature_fast;
+        use rand::Rng;
+
+        let default_effort = g.config.default_reasoning_effort;
+        let prompt_str = render_glimmer_prompt(req, default_effort);
+        if prompt_str.contains("<unsupported_media>") {
+            anyhow::bail!("multimodal inputs are not supported for Muse Glimmer 1.5 text mode");
+        }
+        let tokenizer = g
+            .tokenizer
+            .as_ref()
+            .context("Glimmer tokenizer not loaded")?
+            .clone();
+        let encoding = tokenizer
+            .encode(prompt_str.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("Glimmer tokenizer encode error: {e}"))?;
+        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+        let prompt_len = prompt_ids.len();
+        if prompt_len == 0 {
+            anyhow::bail!("encoded Glimmer prompt is empty");
+        }
+        let (max_ctx, vocab_sz, stop_ids) = {
+            let m = g.glimmer_model.as_ref().context("Glimmer model not loaded")?;
+            (
+                m.kv.max_context_tokens,
+                m.files.config.text_config.vocab_size,
+                m.files.config.stop_token_ids.clone(),
+            )
+        };
+        if prompt_len + MIN_GENERATION_HEADROOM_TOKENS > max_ctx {
+            anyhow::bail!(
+                "context_length_exceeded: prompt has {prompt_len} tokens, maximum context window is {max_ctx} tokens"
+            );
+        }
+
+        let max_new = req
+            .max_completion_tokens
+            .or(req.max_tokens)
+            .unwrap_or(2048)
+            .min(max_ctx.saturating_sub(prompt_len));
+        let temperature = req.temperature.unwrap_or(0.6);
+
+        on_prefill_done(PrefillReport {
+            prompt_tokens: prompt_len,
+            cached_prompt_tokens: 0,
+            created_cache_tokens: prompt_len,
+        });
+
+        g.state = EngineState::Generating;
+        g.active_requests += 1;
+        let ready_status = g.status_message.clone();
+
+        let result: Result<GenerationSummary> = (|| {
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "stop".to_string();
+            let mut matched_stop_sequence = None;
+            let mut parser = GlimmerStreamParser::new();
+
+            let t_prefill = Instant::now();
+            let logits = {
+                let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                m.forward(&prompt_ids, LogitsMode::LastTokenOnly)?
+            };
+            g.live_seq_tokens = prompt_ids.clone();
+            let prefill_secs = t_prefill.elapsed().as_secs_f32();
+            if prefill_secs > 0.0 {
+                g.prefill_tok_s = prompt_len as f32 / prefill_secs;
+                g.last_ttft_ms = prefill_secs * 1000.0;
+            }
+
+            let mut rng = rand::thread_rng();
+            let mut next_tok = if temperature <= 0.0 {
+                argmax_u32(&logits[..vocab_sz])
+            } else {
+                sample_temperature_fast(&logits[..vocab_sz], temperature, &mut rng)
+            };
+            let decode_start = Instant::now();
+
+            for _ in 0..max_new {
+                if is_cancelled() {
+                    finish_reason = "cancelled".into();
+                    break;
+                }
+                if stop_ids.contains(&next_tok) {
+                    finish_reason = "stop".into();
+                    break;
+                }
+                completion_tokens += 1;
+                g.total_tokens_generated += 1;
+                g.live_seq_tokens.push(next_tok);
+                if let Ok(piece) = tokenizer.decode(&[next_tok], false) {
+                    for ev in parser.push_token_text(&piece) {
+                        on_event(ev);
+                    }
+                }
+                let logits = {
+                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                    m.forward(&[next_tok], LogitsMode::LastTokenOnly)?
+                };
+                next_tok = if temperature <= 0.0 {
+                    argmax_u32(&logits[..vocab_sz])
+                } else {
+                    sample_temperature_fast(&logits[..vocab_sz], temperature, &mut rng)
+                };
+            }
+            for ev in parser.flush() {
+                on_event(ev);
+            }
+            let dec_secs = decode_start.elapsed().as_secs_f32();
+            if completion_tokens > 0 && dec_secs > 0.0 {
+                g.decode_tok_s = completion_tokens as f32 / dec_secs;
+            }
+            Ok(GenerationSummary {
+                prompt_tokens: prompt_len,
+                cached_prompt_tokens: 0,
+                created_cache_tokens: prompt_len,
+                completion_tokens,
+                finish_reason,
+                matched_stop_sequence,
+            })
+        })();
+
+        g.active_requests = g.active_requests.saturating_sub(1);
+        if result.is_ok() {
+            g.total_requests_served += 1;
+        }
+        g.state = EngineState::Ready;
+        g.status_message = ready_status;
+        self.publish_telemetry(g);
+        result
+    }
+}
+
+fn argmax_u32(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
 }

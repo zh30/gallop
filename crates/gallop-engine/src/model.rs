@@ -39,6 +39,8 @@ pub enum ModelExecError {
     BatchTooLarge(usize, usize),
     #[error("context length {requested} exceeds maximum allocated window {max_context}")]
     ContextLimitExceeded { requested: usize, max_context: usize },
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }
 
 /// Lightweight L1 checkpoint for the active GPU arena: stores exact 40-layer SWA ring buffer

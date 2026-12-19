@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub enum DetectedArchitecture {
     Inkling2Mini,
     Qwen4Moe,
+    MuseGlimmer15,
 }
 
 /// Inspect `config.json` in `model_dir` to determine which Gallop backend owns it.
@@ -41,7 +42,9 @@ pub fn detect_model_architecture(model_dir: &Path) -> Result<DetectedArchitectur
         })
         .unwrap_or(false);
 
-    if has_qwen4_arch
+    if model_type == "muse_glimmer" || text_model_type == "muse_glimmer_text" {
+        Ok(DetectedArchitecture::MuseGlimmer15)
+    } else if has_qwen4_arch
         || model_type.starts_with("qwen4")
         || text_model_type.starts_with("qwen4")
     {
@@ -1152,6 +1155,18 @@ pub fn discover_local_models(
                 "Inkling 2 Mini".to_string(),
                 262_144,
             ),
+            DetectedArchitecture::MuseGlimmer15 => {
+                let ctx = if dir_lower.contains("int4") {
+                    131_072usize
+                } else {
+                    262_144
+                };
+                (
+                    "muse-glimmer-1.5-30b-int4".to_string(),
+                    "Muse Glimmer 1.5 30B INT4".to_string(),
+                    ctx,
+                )
+            }
             DetectedArchitecture::Qwen4Moe => {
                 if dir_lower.contains("uncensored") {
                     (

@@ -40,6 +40,10 @@ path = "src/bin/gallop_apply_abliteration.rs"
 name = "gallop-pack-qwen4-mtp"
 path = "src/bin/gallop_pack_qwen4_mtp.rs"
 
+[[bin]]
+name = "gallop-glimmer-bench"
+path = "src/bin/gallop_glimmer_bench.rs"
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
