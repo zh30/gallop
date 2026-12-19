@@ -27,6 +27,7 @@
 - **原生双架构多模型引擎**：
   - **Qwen4-35B-A3B**（4-bit MLX / Uncensored 版本）：完整实现 40 层混合架构（**30 层 Gated DeltaNet + 10 层 QSA 稀疏注意力**）、**4 流 Hyper-Connections**、**256 专家 Top-8 MoE + 共享专家**，以及 **零显存 MMap PLE**（`10.7 GiB` 直接走 SSD/系统页缓存，GPU 仅占 `18.4 GiB`）。
   - **Inkling-2-Mini**：零拷贝原生 **NVFP4**（E2M1）与 **MXFP8**（E4M3FN）执行、精确 48 逻辑层循环核心（`AttnRes`）、SITU 激活及 GPU 常驻 **DSpark MTP**（`mtp.safetensors`）投机草稿模型。
+  - **Muse Glimmer 1.5 30B INT4**（文本）：官方 **fractional_q4**（gs=256）+ 动态 **INT8** 激活（W4A8）、52 层 dense GQA（SWA 2048 + 13 层全局 KV）、ATEM 工具模板；**text-only** 仅加载 LM 分片 1–3（约 14.4 GiB 磁盘，跳过 vision 分片）。
 - **零显存 / 原生无损投机解码**：
   - Qwen4 内置自适应 6→4→3-gram 后缀草稿器 + `B=2..8` 权重共享验证内核 + **`0.91 ms` 比特级精确 GPU DeltaNet/Conv 状态回滚**（贪心与温度采样均 100% 数学无损）。
   - Inkling-2-Mini 内置 DSpark 神经草稿与精确拒绝采样。
@@ -67,7 +68,7 @@ flowchart LR
         IPC["UDS IPC 服务"] --> RT
         RT --> CACHE["三级前缀缓存<br/>L1 实时 · L2 UMA · L3 NVMe"]
         RT --> SPEC["无损投机解码<br/>后缀 N-gram / DSpark MTP"]
-        RT --> ENG["模型推理引擎<br/>Qwen4-35B-A3B · Inkling-2-Mini"]
+        RT --> ENG["模型推理引擎<br/>Qwen4 · Inkling-2 · Glimmer 1.5 INT4"]
     end
 
     ENG --> METAL["gallop-metal<br/>手写 Metal 4 (MSL 3.2)<br/>零拷贝统一内存权重与状态"]
@@ -106,6 +107,12 @@ mkdir -p ~/.gallop/models/Qwen4-35B-A3B-4bit
 mkdir -p ~/.gallop/models/Inkling-2-Mini
 huggingface-cli download thinkingmachines/Inkling-2-Mini \
   --local-dir ~/.gallop/models/Inkling-2-Mini
+
+# 方案 C：Muse Glimmer 1.5 30B INT4（文本，LM 分片 1–3，约 14.4 GiB；勿下载 model-00004 vision 分片亦可手动省略）
+mkdir -p ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4
+huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --local-dir ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4 \
+  --exclude "model-00004-of-00004.safetensors"
 ```
 
 ### 2. 编译与打包
@@ -158,6 +165,13 @@ cargo test --release --workspace
 
 # Inkling-2-Mini 真实权重基准
 ./target/release/gallop-bench ~/.gallop/models/Inkling-2-Mini
+
+# Muse Glimmer 1.5 INT4 文本基准（请在 M2 Max 64 GB 真机验收吞吐；本机需完整权重）
+./target/release/gallop-glimmer-bench ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4
+python3 tools/glimmer_parity_verify.py --model-dir ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4
+
+# 外部对照（同一台 Mac）：Meta muse-inference Metal INT4 文本引擎
+#   uv pip install muse-inference && muse-inference pull glimmer_1_5 && muse-inference serve
 ```
 
 ---

@@ -12,6 +12,7 @@ gallop-protocol = { path = "../gallop-protocol" }
 gallop-weights = { path = "../gallop-weights" }
 half.workspace = true
 libc.workspace = true
+objc2.workspace = true
 objc2-metal.workspace = true
 parking_lot.workspace = true
 rand.workspace = true

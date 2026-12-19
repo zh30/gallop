@@ -4,6 +4,9 @@
 
 pub mod chat_protocol;
 pub mod dspark;
+pub mod glimmer_model;
+pub mod glimmer_chat_protocol;
+pub mod glimmer_dflash2;
 pub mod model;
 pub mod qwen4_cache;
 pub mod qwen4_chat_protocol;
@@ -14,6 +17,9 @@ pub mod speculator;
 
 pub use chat_protocol::*;
 pub use dspark::*;
+pub use glimmer_model::*;
+pub use glimmer_chat_protocol::*;
+pub use glimmer_dflash2::*;
 pub use model::*;
 pub use qwen4_cache::*;
 pub use qwen4_chat_protocol::*;
