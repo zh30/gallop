@@ -8,9 +8,12 @@ use crate::chat_protocol::{
 use crate::dspark::DsparkMetalModel;
 use crate::model::{Inkling2MetalModel, LogitsMode, SwaConvCheckpoint};
 use crate::qwen4_cache::{compute_qwen4_model_fingerprint, Qwen4PrefixCache};
-use crate::glimmer_chat_protocol::{render_glimmer_prompt, GlimmerStreamParser, GLIMMER_EOS_ID};
-use crate::glimmer_dflash2::GlimmerDflash2Engine;
-use crate::glimmer_model::GlimmerMetalModel;
+use crate::glimmer_cache::{compute_glimmer_model_fingerprint, GlimmerFullPrefixSnapshot, GlimmerPrefixCache};
+use crate::glimmer_chat_protocol::{
+    render_glimmer_prompt, GlimmerStreamParser, GLIMMER_EOS_ID, GLIMMER_EOT_ID,
+};
+use crate::glimmer_dflash2::{choose_dflash2_verify_len, GlimmerDflash2Engine};
+use crate::glimmer_model::{GlimmerMetalModel, GLIMMER_PREFILL_CHUNK};
 use crate::qwen4_chat_protocol::{render_qwen4_prompt, Qwen4StreamParser};
 use crate::qwen4_model::{
     Qwen4FullPrefixSnapshot, Qwen4MetalModel, Qwen4StateCheckpoint, MAX_SPEC_VERIFY,
@@ -72,8 +75,8 @@ struct PreflightState {
 const INKLING2_ACTIVE_BYTES_PER_DECODE: f64 = 4.04e9;
 /// Active bytes read per B=1 decode step for Qwen4-35B-A3B 4-bit (~3B active params × 0.56 B/param + LM head + DeltaNet/QSA state ≈ 2.25 GB).
 const QWEN4_ACTIVE_BYTES_PER_DECODE: f64 = 2.25e9;
-/// Active bytes read per B=1 decode for Muse Glimmer 1.5 30B INT4 dense (~12.5 GiB order-of-magnitude).
-const GLIMMER_ACTIVE_BYTES_PER_DECODE: f64 = 1.25e10;
+/// Active bytes read per B=1 decode for Muse Glimmer 1.5 30B INT4 dense (~14.3 GB: 27.8B active text params * 0.5156 B).
+const GLIMMER_ACTIVE_BYTES_PER_DECODE: f64 = 1.43e10;
 
 pub struct HardwareInfo {
     pub gpu_name: String,
@@ -165,6 +168,8 @@ struct RuntimeInner {
     /// Muse Glimmer 1.5 30B INT4 text model (mutually exclusive with Inkling/Qwen4).
     glimmer_model: Option<GlimmerMetalModel>,
     glimmer_dflash: GlimmerDflash2Engine,
+    /// L2 UMA + L3 NVMe persistent prefix cache for Muse Glimmer 1.5 (survives restarts & hot-swaps!).
+    glimmer_cache: GlimmerPrefixCache,
     /// Compact L1 recurrent state checkpoints for Qwen4 multi-turn prefix reuse (~63 MiB each).
     qwen4_checkpoints: Vec<Qwen4StateCheckpoint>,
     /// L2 UMA + L3 NVMe persistent prefix cache for Qwen4-35B-A3B (survives restarts & hot-swaps!).
@@ -269,6 +274,7 @@ impl GallopRuntime {
             qwen4_model: None,
             glimmer_model: None,
             glimmer_dflash: GlimmerDflash2Engine::new(enable_spec),
+            glimmer_cache: GlimmerPrefixCache::new(GlimmerPrefixCache::default_cache_dir()),
             qwen4_checkpoints: Vec::new(),
             qwen4_cache: Qwen4PrefixCache::new(Qwen4PrefixCache::default_cache_dir()),
             dspark_model: None,
@@ -328,9 +334,15 @@ impl GallopRuntime {
                     q.files.ple_mmap_mib(),
                 )
             } else if let Some(gl) = &g.glimmer_model {
+                let df_mib = g
+                    .glimmer_dflash
+                    .model
+                    .as_ref()
+                    .map(|m| m.files.size_mib())
+                    .unwrap_or(0);
                 (
                     gl.files.gpu_weights_mib(),
-                    0u64,
+                    df_mib,
                     (gl.kv.total_kv_bytes() as u64) / (1024 * 1024),
                     (gl.scratch_total_bytes() as u64) / (1024 * 1024),
                     0u64,
@@ -353,7 +365,9 @@ impl GallopRuntime {
                 .sum::<u64>()
                 / (1024 * 1024)
         };
-        let radix_prefix_mib = g.cache.l2_used_mib() + l1_ckpt_mib;
+        let radix_prefix_mib = g.cache.l2_used_mib()
+            + l1_ckpt_mib
+            + ((g.qwen4_cache.l2_bytes() + g.glimmer_cache.l2_bytes()) as u64) / (1024 * 1024);
 
         let active_bytes_per_decode = match g.active_architecture {
             Some(ModelArchitecture::Qwen4Moe) => QWEN4_ACTIVE_BYTES_PER_DECODE,
@@ -391,7 +405,24 @@ impl GallopRuntime {
                 scratch_arena_mib,
                 ple_mmap_mib,
             },
-            dspark: g.dspark.stats(),
+            dspark: if g.glimmer_model.is_some() {
+                let df = &g.glimmer_dflash;
+                let mean_acc = df.mean_accepted();
+                gallop_protocol::DsparkStats {
+                    enabled: df.enabled,
+                    loaded: df.model.is_some(),
+                    avg_accepted_tokens: mean_acc,
+                    speedup_multiplier: if df.total_steps > 0 {
+                        (1.0 + mean_acc) / 1.15
+                    } else {
+                        1.0
+                    },
+                    total_draft_steps: df.total_steps,
+                    total_accepted_tokens: df.total_accepted,
+                }
+            } else {
+                g.dspark.stats()
+            },
             radix: radix_stats,
             config: g.config.clone(),
             active_model_id: g.active_model_id.clone(),
@@ -522,6 +553,26 @@ impl GallopRuntime {
             if let Some(snap) = preserved_q4 {
                 g.qwen4_cache.insert_l2(snap.clone(), false);
                 g.qwen4_cache.persist_l3_async(snap);
+            }
+            // Preserve valuable live Glimmer prefix to L2 + L3 NVMe BEFORE hot-swapping away!
+            let preserved_gl = if g.config.enable_radix_cache
+                && g.live_seq_tokens.len() >= 1024
+                && g.live_seq_tokens.len() <= MAX_L2_L3_SNAPSHOT_TOKENS
+            {
+                let fp = g.glimmer_cache.model_fingerprint();
+                g.glimmer_model.as_ref().map(|gl| {
+                    Arc::new(gl.capture_full_snapshot(
+                        &g.live_seq_tokens,
+                        g.glimmer_dflash.model.as_ref(),
+                        fp,
+                    ))
+                })
+            } else {
+                None
+            };
+            if let Some(snap) = preserved_gl {
+                g.glimmer_cache.insert_l2(snap.clone(), false);
+                g.glimmer_cache.persist_l3_async(snap);
             }
             if let Some(q) = g.qwen4_model.as_mut() {
                 q.state_arena.zeroize_all();
@@ -740,6 +791,10 @@ impl GallopRuntime {
                 let tokenizer = Tokenizer::from_file(&files.tokenizer_path)
                     .map_err(|e| anyhow::anyhow!("failed loading Glimmer tokenizer.json: {e}"))?;
                 let gpu_gib = files.gpu_weights_mib() as f32 / 1024.0;
+                let glimmer_fp = compute_glimmer_model_fingerprint(
+                    &model_dir,
+                    files.gpu_weights_mib() * 1024 * 1024,
+                );
                 let glimmer_model = GlimmerMetalModel::load(self.metal.clone(), files, max_ctx)?;
                 let actual_max_ctx = glimmer_model.kv.max_context_tokens;
                 let tok_arc = Arc::new(tokenizer.clone());
@@ -750,9 +805,18 @@ impl GallopRuntime {
                 g.dspark_synced = false;
                 g.model = None;
                 g.qwen4_model = None;
+                g.glimmer_cache.set_model_fingerprint(glimmer_fp);
                 g.glimmer_model = Some(glimmer_model);
-                g.glimmer_dflash =
-                    GlimmerDflash2Engine::new(g.config.enable_dspark);
+                g.glimmer_dflash = GlimmerDflash2Engine::try_load_for_model(
+                    self.metal.clone(),
+                    &model_dir,
+                    g.config.enable_dspark,
+                );
+                let dflash_tag = if g.glimmer_dflash.is_ready() {
+                    " + DFlash-2"
+                } else {
+                    ""
+                };
                 g.tokenizer = Some(tokenizer);
                 g.tok_end_message = Some(GLIMMER_EOS_ID);
                 g.tok_msg_user = None;
@@ -770,7 +834,7 @@ impl GallopRuntime {
                 g.active_architecture = Some(ModelArchitecture::MuseGlimmer15);
                 g.state = EngineState::Ready;
                 g.status_message = format!(
-                    "Muse Glimmer 1.5 INT4 ready (GPU LM shards: {gpu_gib:.1} GiB, text-only, MaxCtx: {}K)",
+                    "Muse Glimmer 1.5 INT4{dflash_tag} ready ({gpu_gib:.1} GiB, MaxCtx: {}K)",
                     actual_max_ctx / 1024
                 );
                 {
@@ -798,6 +862,7 @@ impl GallopRuntime {
         if let Some(gl) = g.glimmer_model.as_mut() {
             gl.kv.reset_and_zeroize();
         }
+        g.glimmer_dflash.zeroize();
         if let Some(dm) = g.dspark_model.as_mut() {
             dm.reset();
         }
@@ -832,13 +897,15 @@ impl GallopRuntime {
     pub fn update_config(&self, cfg: EngineConfig) {
         let reload_dir = {
             let mut g = self.inner.lock();
-            let is_loaded = g.model.is_some() || g.qwen4_model.is_some();
+            let is_loaded =
+                g.model.is_some() || g.qwen4_model.is_some() || g.glimmer_model.is_some();
             let needs_reload = is_loaded
                 && (g.config.kv_precision != cfg.kv_precision
                     || g.config.max_context_tokens != cfg.max_context_tokens
                     || g.config.model_dir != cfg.model_dir);
             g.cache.set_enabled(cfg.enable_radix_cache);
             g.dspark.enabled = cfg.enable_dspark;
+            g.glimmer_dflash.enabled = cfg.enable_dspark;
             g.config = cfg.clone();
             {
                 let mut pf = self.preflight.write();
@@ -933,6 +1000,7 @@ impl GallopRuntime {
             ckpt.zeroize();
         }
         g.qwen4_checkpoints.clear();
+        g.glimmer_cache.clear_all();
         if let Some(m) = g.model.as_mut() {
             m.kv_arena.reset_and_zeroize();
         }
@@ -940,6 +1008,10 @@ impl GallopRuntime {
             q.state_arena.zeroize_all();
             q.mtp_zeroize();
         }
+        if let Some(gl) = g.glimmer_model.as_mut() {
+            gl.kv.reset_and_zeroize();
+        }
+        g.glimmer_dflash.zeroize();
         if let Some(dm) = g.dspark_model.as_mut() {
             dm.reset();
             g.dspark_synced = true;
@@ -2616,9 +2688,8 @@ impl GallopRuntime {
         F: FnMut(ParsedStreamEvent),
         C: Fn() -> bool,
     {
-        use crate::model::LogitsMode;
+        use crate::glimmer_model::GLIMMER_SWA_RING_CAP;
         use crate::speculator::sample_temperature_fast;
-        use rand::Rng;
 
         let default_effort = g.config.default_reasoning_effort;
         let prompt_str = render_glimmer_prompt(req, default_effort);
@@ -2638,12 +2709,13 @@ impl GallopRuntime {
         if prompt_len == 0 {
             anyhow::bail!("encoded Glimmer prompt is empty");
         }
-        let (max_ctx, vocab_sz, stop_ids) = {
+        let (max_ctx, vocab_sz, stop_ids, sliding_window) = {
             let m = g.glimmer_model.as_ref().context("Glimmer model not loaded")?;
             (
                 m.kv.max_context_tokens,
                 m.files.config.text_config.vocab_size,
                 m.files.config.stop_token_ids.clone(),
+                m.files.config.text_config.sliding_window,
             )
         };
         if prompt_len + MIN_GENERATION_HEADROOM_TOKENS > max_ctx {
@@ -2659,71 +2731,549 @@ impl GallopRuntime {
             .min(max_ctx.saturating_sub(prompt_len));
         let temperature = req.temperature.unwrap_or(0.6);
 
+        // Exact L1 / L2 UMA / L3 NVMe tiered prefix cache lookup!
+        let use_dflash = g.glimmer_dflash.is_ready();
+        let lcp_raw = g
+            .live_seq_tokens
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let lcp = if lcp_raw == prompt_len {
+            prompt_len.saturating_sub(1)
+        } else {
+            lcp_raw
+        };
+        let ring_headroom = GLIMMER_SWA_RING_CAP.saturating_sub(sliding_window);
+        let l1_valid = g.config.enable_radix_cache
+            && lcp > 0
+            && g.glimmer_model
+                .as_ref()
+                .map(|m| m.seq_pos() >= lcp && m.seq_pos().saturating_sub(lcp) <= ring_headroom)
+                .unwrap_or(false)
+            && (!use_dflash
+                || g.glimmer_dflash
+                    .model
+                    .as_ref()
+                    .map(|df| df.ctx_len >= lcp)
+                    .unwrap_or(true));
+        let l1_len = if l1_valid { lcp } else { 0 };
+        let l2_match = if g.config.enable_radix_cache {
+            g.glimmer_cache.match_best_l2(&prompt_ids)
+        } else {
+            None
+        };
+        let l2_len = l2_match.as_ref().map(|s| s.tokens.len()).unwrap_or(0);
+        let l3_avail_len = if g.config.enable_radix_cache {
+            g.glimmer_cache.best_l3_match_len(&prompt_ids)
+        } else {
+            0
+        };
+
+        enum GlimmerCachePlan {
+            Miss,
+            L1Reuse(usize),
+            L2Restore(Arc<GlimmerFullPrefixSnapshot>),
+            L3Restore,
+        }
+        let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
+            GlimmerCachePlan::L1Reuse(l1_len)
+        } else if l2_len >= l3_avail_len && l2_len > 0 {
+            GlimmerCachePlan::L2Restore(l2_match.unwrap())
+        } else if l3_avail_len > 0 {
+            GlimmerCachePlan::L3Restore
+        } else {
+            GlimmerCachePlan::Miss
+        };
+
+        let switching_away = matches!(
+            plan,
+            GlimmerCachePlan::Miss | GlimmerCachePlan::L2Restore(_) | GlimmerCachePlan::L3Restore
+        );
+        if g.config.enable_radix_cache
+            && switching_away
+            && g.live_seq_tokens.len() >= 1024
+            && g.live_seq_tokens.len() <= MAX_L2_L3_SNAPSHOT_TOKENS
+        {
+            let fp = g.glimmer_cache.model_fingerprint();
+            if let Some(m) = g.glimmer_model.as_ref() {
+                let snap = Arc::new(m.capture_full_snapshot(
+                    &g.live_seq_tokens,
+                    g.glimmer_dflash.model.as_ref(),
+                    fp,
+                ));
+                g.glimmer_cache.insert_l2(snap, false);
+            }
+        }
+
+        let t_restore = Instant::now();
+        let (cached_tokens, hit_tier): (usize, u8) = match plan {
+            GlimmerCachePlan::L1Reuse(pos) => {
+                let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                m.truncate_cache(pos);
+                if let Some(df) = g.glimmer_dflash.model.as_mut() {
+                    df.truncate(pos);
+                }
+                g.live_seq_tokens.truncate(pos);
+                (pos, 1)
+            }
+            GlimmerCachePlan::L2Restore(snap) => {
+                let ok = {
+                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                    m.restore_full_snapshot(&snap, g.glimmer_dflash.model.as_mut())
+                };
+                if ok {
+                    let pos = snap.tokens.len();
+                    g.live_seq_tokens = snap.tokens.clone();
+                    (pos, 2)
+                } else {
+                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                    m.reset_cache();
+                    g.glimmer_dflash.reset();
+                    g.live_seq_tokens.clear();
+                    (0, 0)
+                }
+            }
+            GlimmerCachePlan::L3Restore => {
+                if let Some(snap) = g.glimmer_cache.load_best_l3(&prompt_ids) {
+                    let ok = {
+                        let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                        m.restore_full_snapshot(&snap, g.glimmer_dflash.model.as_mut())
+                    };
+                    if ok {
+                        let pos = snap.tokens.len();
+                        g.live_seq_tokens = snap.tokens.clone();
+                        (pos, 3)
+                    } else {
+                        let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                        m.reset_cache();
+                        g.glimmer_dflash.reset();
+                        g.live_seq_tokens.clear();
+                        (0, 0)
+                    }
+                } else {
+                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                    m.reset_cache();
+                    g.glimmer_dflash.reset();
+                    g.live_seq_tokens.clear();
+                    (0, 0)
+                }
+            }
+            GlimmerCachePlan::Miss => {
+                let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                m.reset_cache();
+                g.glimmer_dflash.reset();
+                g.live_seq_tokens.clear();
+                (0, 0)
+            }
+        };
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+        g.cache.record_lookup(hit_tier, cached_tokens);
+        let created_cache_tokens = prompt_len - cached_tokens;
+
+        tracing::info!(
+            model = "muse-glimmer-1.5-30b-int4",
+            prompt_tokens = prompt_len,
+            cached_tokens,
+            hit_tier,
+            uncached_tokens = created_cache_tokens,
+            restore_ms = format_args!("{:.2}", restore_ms),
+            "Starting Glimmer generation"
+        );
+
         on_prefill_done(PrefillReport {
             prompt_tokens: prompt_len,
-            cached_prompt_tokens: 0,
-            created_cache_tokens: prompt_len,
+            cached_prompt_tokens: cached_tokens,
+            created_cache_tokens,
         });
 
         g.state = EngineState::Generating;
         g.active_requests += 1;
         let ready_status = g.status_message.clone();
+        g.status_message = format!(
+            "Muse Glimmer prefilling 0 / {created_cache_tokens} tok (L{hit_tier} hit: {cached_tokens} tok)..."
+        );
+        self.publish_telemetry(g);
+
+        let sys_boundary = prompt_ids
+            .iter()
+            .position(|&t| t == GLIMMER_EOT_ID)
+            .map(|i| i + 1);
+        let dflash_win = g
+            .glimmer_dflash
+            .model
+            .as_ref()
+            .map(|df| df.files.config.sliding_window)
+            .unwrap_or(sliding_window);
+        let inject_from = prompt_len.saturating_sub(dflash_win);
 
         let result: Result<GenerationSummary> = (|| {
             let mut completion_tokens = 0usize;
             let mut finish_reason = "stop".to_string();
-            let mut matched_stop_sequence = None;
+            let matched_stop_sequence: Option<String> = None;
             let mut parser = GlimmerStreamParser::new();
+            let mut emitted_tool_call = false;
 
+            let mut dflash_zero_streak: usize = 0;
+            let mut dflash_cooldown: usize = 0;
+            let mut pending_inject: Option<(usize, usize)> = None;
+            let mut ema_t8_ms: f32 = 158.0;
+            let mut ema_t16_ms: f32 = 220.0;
             let t_prefill = Instant::now();
-            let logits = {
-                let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
-                m.forward(&prompt_ids, LogitsMode::LastTokenOnly)?
-            };
-            g.live_seq_tokens = prompt_ids.clone();
+            let mut logits = Vec::with_capacity(vocab_sz);
+            let mut cur_pos = cached_tokens;
+            let mut prefilled_so_far = 0usize;
+            let mut sys_anchor_saved = sys_boundary.map(|b| cached_tokens >= b).unwrap_or(true);
+            let glimmer_fp = g.glimmer_cache.model_fingerprint();
+
+            while cur_pos < prompt_len {
+                if is_cancelled() {
+                    anyhow::bail!("client disconnected during Glimmer prefill");
+                }
+                let mut next_end = (cur_pos + GLIMMER_PREFILL_CHUNK).min(prompt_len);
+                if !sys_anchor_saved {
+                    if let Some(sb) = sys_boundary {
+                        if cur_pos < sb && next_end > sb {
+                            next_end = sb;
+                        }
+                    }
+                }
+                let chunk = &prompt_ids[cur_pos..next_end];
+                let is_last = next_end == prompt_len;
+                let need_taps = use_dflash && next_end > inject_from;
+                {
+                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                    let res = m.forward_prefill_chunk_with_dflash2(
+                        chunk,
+                        is_last,
+                        need_taps,
+                        g.glimmer_dflash.model.as_mut(),
+                    )?;
+                    if is_last {
+                        logits = res;
+                    }
+                }
+                g.live_seq_tokens.extend_from_slice(chunk);
+                cur_pos = next_end;
+                prefilled_so_far += chunk.len();
+
+                if !sys_anchor_saved && sys_boundary == Some(cur_pos) {
+                    sys_anchor_saved = true;
+                    if g.config.enable_radix_cache
+                        && cur_pos >= 1024
+                        && cur_pos <= MAX_L2_L3_SNAPSHOT_TOKENS
+                    {
+                        if let Some(m) = g.glimmer_model.as_ref() {
+                            let snap = Arc::new(m.capture_full_snapshot(
+                                &g.live_seq_tokens,
+                                g.glimmer_dflash.model.as_ref(),
+                                glimmer_fp,
+                            ));
+                            g.glimmer_cache.insert_l2(snap.clone(), true);
+                            g.glimmer_cache.persist_l3_async(snap);
+                        }
+                    }
+                }
+
+                let elapsed = t_prefill.elapsed().as_secs_f32();
+                if elapsed > 0.0 {
+                    g.prefill_tok_s = prefilled_so_far as f32 / elapsed;
+                }
+                g.status_message = format!(
+                    "Muse Glimmer prefilling {prefilled_so_far} / {created_cache_tokens} tok ({:.0} tok/s)...",
+                    g.prefill_tok_s
+                );
+                self.publish_telemetry(g);
+            }
+
+            // Persist end-of-prompt snapshot for instant next-turn L2/L3 reuse
+            if g.config.enable_radix_cache
+                && prompt_len >= 2048
+                && created_cache_tokens >= 512
+                && prompt_len <= MAX_L2_L3_SNAPSHOT_TOKENS
+            {
+                if let Some(m) = g.glimmer_model.as_ref() {
+                    let snap = Arc::new(m.capture_full_snapshot(
+                        &g.live_seq_tokens,
+                        g.glimmer_dflash.model.as_ref(),
+                        glimmer_fp,
+                    ));
+                    g.glimmer_cache.insert_l2(snap.clone(), false);
+                    if created_cache_tokens >= 1024 {
+                        g.glimmer_cache.persist_l3_async(snap);
+                    }
+                }
+            }
+
             let prefill_secs = t_prefill.elapsed().as_secs_f32();
             if prefill_secs > 0.0 {
-                g.prefill_tok_s = prompt_len as f32 / prefill_secs;
+                g.prefill_tok_s = created_cache_tokens as f32 / prefill_secs;
                 g.last_ttft_ms = prefill_secs * 1000.0;
             }
 
-            let mut rng = rand::thread_rng();
-            let mut next_tok = if temperature <= 0.0 {
+            let mut rng = rand::rng();
+            let mut dflash_rng: u64 = rand::Rng::random(&mut rng);
+            let mut next_tok = if temperature <= 1e-5 {
                 argmax_u32(&logits[..vocab_sz])
             } else {
                 sample_temperature_fast(&logits[..vocab_sz], temperature, &mut rng)
             };
             let decode_start = Instant::now();
+            let mut last_telemetry_tok = 0usize;
 
-            for _ in 0..max_new {
+            let mut emit_token = |tok: u32,
+                                  completion_tokens: &mut usize,
+                                  total_tokens_generated: &mut u64,
+                                  live_seq_tokens: &mut Vec<u32>,
+                                  finish_reason: &mut String,
+                                  emitted_tool_call: &mut bool|
+             -> bool {
+                if stop_ids.contains(&tok) {
+                    *finish_reason = if *emitted_tool_call {
+                        "tool_calls".into()
+                    } else {
+                        "stop".into()
+                    };
+                    return true;
+                }
+                *completion_tokens += 1;
+                *total_tokens_generated += 1;
+                live_seq_tokens.push(tok);
+                if let Ok(piece) = tokenizer.decode(&[tok], false) {
+                    for ev in parser.push_token_text(&piece) {
+                        if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                            *emitted_tool_call = true;
+                        }
+                        on_event(ev);
+                    }
+                }
+                if *completion_tokens >= max_new {
+                    *finish_reason = "length".into();
+                    return true;
+                }
+                false
+            };
+
+            while completion_tokens < max_new {
                 if is_cancelled() {
                     finish_reason = "cancelled".into();
                     break;
                 }
-                if stop_ids.contains(&next_tok) {
-                    finish_reason = "stop".into();
+                if emit_token(
+                    next_tok,
+                    &mut completion_tokens,
+                    &mut g.total_tokens_generated,
+                    &mut g.live_seq_tokens,
+                    &mut finish_reason,
+                    &mut emitted_tool_call,
+                ) {
                     break;
                 }
-                completion_tokens += 1;
-                g.total_tokens_generated += 1;
-                g.live_seq_tokens.push(next_tok);
-                if let Ok(piece) = tokenizer.decode(&[next_tok], false) {
-                    for ev in parser.push_token_text(&piece) {
-                        on_event(ev);
+
+                // Lossless DFlash-2 parallel block drafting + single-pass B=16 dense MMA verification!
+                // Supports BOTH greedy (T=0, zero-copy GPU argmax) and exact sampled (T>0) rejection sampling!
+                let can_dflash = use_dflash
+                    && dflash_cooldown == 0
+                    && max_new.saturating_sub(completion_tokens) >= 4
+                    && g.glimmer_model
+                        .as_ref()
+                        .map(|m| m.seq_pos() + 16 <= max_ctx)
+                        .unwrap_or(false);
+
+                if can_dflash {
+                    let t_cycle = Instant::now();
+                    let (verify_drafts, accepted, bonus_tok, start_pos) = if temperature <= 1e-5 {
+                        let (verify_drafts, target_argmax, start_pos) = {
+                            let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                            let df = g.glimmer_dflash.model.as_mut().context("DFlash-2 not loaded")?;
+                            let start_pos = m.seq_pos();
+                            let (inj_pos, inj_n) = pending_inject.take().unwrap_or((start_pos, 0));
+                            let (all_drafts, slot_probs) = df.inject_and_draft_greedy_with_conf(
+                                m, inj_pos, inj_n, next_tok, start_pos,
+                            )?;
+                            let vlen = choose_dflash2_verify_len(&slot_probs, ema_t8_ms, ema_t16_ms)
+                                .min(all_drafts.len());
+                            let verify_drafts = all_drafts[..vlen].to_vec();
+                            let mut verify_in = Vec::with_capacity(1 + verify_drafts.len());
+                            verify_in.push(next_tok);
+                            verify_in.extend_from_slice(&verify_drafts);
+                            let target_argmax = m.forward_batch_verify_greedy(&verify_in, true)?;
+                            (verify_drafts, target_argmax, start_pos)
+                        };
+                        let mut accepted = 0usize;
+                        while accepted < verify_drafts.len()
+                            && target_argmax[accepted] == verify_drafts[accepted]
+                        {
+                            accepted += 1;
+                        }
+                        let bonus_tok = target_argmax[accepted];
+                        (verify_drafts, accepted, bonus_tok, start_pos)
+                    } else {
+                        let (sampled_tokens, accepted, bonus_tok, start_pos) = {
+                            let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                            let df = g.glimmer_dflash.model.as_mut().context("DFlash-2 not loaded")?;
+                            let start_pos = m.seq_pos();
+                            let (inj_pos, inj_n) = pending_inject.take().unwrap_or((start_pos, 0));
+                            let sampled_draft = df.inject_and_draft_sampled(
+                                m,
+                                inj_pos,
+                                inj_n,
+                                next_tok,
+                                start_pos,
+                                temperature,
+                                &mut dflash_rng,
+                            )?;
+                            let slot_q: Vec<f32> = sampled_draft
+                                .tokens
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &tok)| {
+                                    sampled_draft.cand_ids[i]
+                                        .iter()
+                                        .zip(sampled_draft.q_probs[i].iter())
+                                        .find(|&(&cid, _)| cid == tok)
+                                        .map(|(_, &qp)| qp)
+                                        .unwrap_or(0.0)
+                                })
+                                .collect();
+                            let vlen = choose_dflash2_verify_len(&slot_q, ema_t8_ms, ema_t16_ms)
+                                .min(sampled_draft.tokens.len());
+                            let mut verify_in = Vec::with_capacity(1 + vlen);
+                            verify_in.push(next_tok);
+                            verify_in.extend_from_slice(&sampled_draft.tokens[..vlen]);
+                            let (accepted, bonus_tok) = m.forward_batch_verify_sampled_gpu(
+                                &verify_in,
+                                true,
+                                temperature,
+                                &sampled_draft.cand_ids[..vlen],
+                                &sampled_draft.q_probs[..vlen],
+                                &mut dflash_rng,
+                            )?;
+                            (sampled_draft.tokens[..vlen].to_vec(), accepted, bonus_tok, start_pos)
+                        };
+                        (sampled_tokens, accepted, bonus_tok, start_pos)
+                    };
+                    let cycle_ms = t_cycle.elapsed().as_secs_f32() * 1000.0;
+                    if verify_drafts.len() <= 7 {
+                        ema_t8_ms = ema_t8_ms * 0.8 + cycle_ms * 0.2;
+                    } else {
+                        ema_t16_ms = ema_t16_ms * 0.8 + cycle_ms * 0.2;
+                    }
+                    let n_committed = accepted + 1;
+
+                    // Truncate target KV to exact accepted count and DEFER tap inject to fuse with next draft CB!
+                    {
+                        let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                        m.truncate_cache(start_pos + n_committed);
+                    }
+                    pending_inject = Some((start_pos, n_committed));
+                    g.glimmer_dflash.total_steps += 1;
+                    g.glimmer_dflash.total_drafted += verify_drafts.len() as u64;
+                    g.glimmer_dflash.total_accepted += accepted as u64;
+
+                    // Cooldown safeguard: pause speculation for 4 tokens after 3 consecutive 0-accept steps
+                    if accepted == 0 {
+                        dflash_zero_streak += 1;
+                        if dflash_zero_streak >= 3 {
+                            dflash_cooldown = 4;
+                            dflash_zero_streak = 0;
+                        }
+                    } else {
+                        dflash_zero_streak = 0;
+                    }
+
+                    let mut stopped = false;
+                    for &d_tok in &verify_drafts[..accepted] {
+                        if is_cancelled() {
+                            finish_reason = "cancelled".into();
+                            stopped = true;
+                            break;
+                        }
+                        if emit_token(
+                            d_tok,
+                            &mut completion_tokens,
+                            &mut g.total_tokens_generated,
+                            &mut g.live_seq_tokens,
+                            &mut finish_reason,
+                            &mut emitted_tool_call,
+                        ) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                    next_tok = bonus_tok;
+                } else {
+                    if use_dflash {
+                        dflash_cooldown = dflash_cooldown.saturating_sub(1);
+                    }
+                    next_tok = {
+                        let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                        if let Some((inj_pos, inj_n)) = pending_inject.take() {
+                            if use_dflash {
+                                if let Some(df) = g.glimmer_dflash.model.as_mut() {
+                                    df.inject_from_target_taps(m, inj_pos, inj_n)?;
+                                }
+                            }
+                        }
+                        let start_pos = m.seq_pos();
+                        let tok = if temperature <= 1e-5 {
+                            m.forward_decode_argmax_gpu(next_tok, use_dflash)?
+                        } else {
+                            let logits_slice = m.forward_decode_logits_slice(next_tok, use_dflash)?;
+                            sample_temperature_fast(&logits_slice[..vocab_sz], temperature, &mut rng)
+                        };
+                        if use_dflash {
+                            if let Some(df) = g.glimmer_dflash.model.as_mut() {
+                                df.inject_from_target_taps(m, start_pos, 1)?;
+                            }
+                        }
+                        tok
+                    };
+                }
+
+                if completion_tokens.saturating_sub(last_telemetry_tok) >= 2 {
+                    last_telemetry_tok = completion_tokens;
+                    let dec_secs = decode_start.elapsed().as_secs_f32();
+                    if dec_secs > 0.0 {
+                        g.decode_tok_s = completion_tokens as f32 / dec_secs;
+                    }
+                    g.status_message = format!(
+                        "Glimmer generating ({completion_tokens} tok @ {:.1} tok/s)...",
+                        g.decode_tok_s
+                    );
+                    self.publish_telemetry(g);
+                }
+            }
+            // CRITICAL L1 SYNC: flush clamped pending_inject and align BOTH target & DFlash-2 KV
+            // to exact g.live_seq_tokens.len() so Turn 2 hits L1 0ms instead of re-prefilling!
+            {
+                let final_len = g.live_seq_tokens.len();
+                let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                if use_dflash {
+                    if let Some(df) = g.glimmer_dflash.model.as_mut() {
+                        if let Some((inj_pos, inj_n)) = pending_inject.take() {
+                            let clamped_n =
+                                inj_pos.saturating_add(inj_n).min(final_len).saturating_sub(inj_pos);
+                            if clamped_n > 0 {
+                                df.inject_from_target_taps(m, inj_pos, clamped_n)?;
+                            }
+                        }
+                        df.truncate(final_len);
                     }
                 }
-                let logits = {
-                    let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
-                    m.forward(&[next_tok], LogitsMode::LastTokenOnly)?
-                };
-                next_tok = if temperature <= 0.0 {
-                    argmax_u32(&logits[..vocab_sz])
-                } else {
-                    sample_temperature_fast(&logits[..vocab_sz], temperature, &mut rng)
-                };
+                m.truncate_cache(final_len);
             }
             for ev in parser.flush() {
+                if matches!(ev, ParsedStreamEvent::ToolCall { .. }) {
+                    emitted_tool_call = true;
+                }
                 on_event(ev);
+            }
+            if finish_reason == "stop" && emitted_tool_call {
+                finish_reason = "tool_calls".into();
             }
             let dec_secs = decode_start.elapsed().as_secs_f32();
             if completion_tokens > 0 && dec_secs > 0.0 {
@@ -2731,8 +3281,8 @@ impl GallopRuntime {
             }
             Ok(GenerationSummary {
                 prompt_tokens: prompt_len,
-                cached_prompt_tokens: 0,
-                created_cache_tokens: prompt_len,
+                cached_prompt_tokens: cached_tokens,
+                created_cache_tokens,
                 completion_tokens,
                 finish_reason,
                 matched_stop_sequence,

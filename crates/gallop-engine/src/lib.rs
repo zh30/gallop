@@ -4,6 +4,7 @@
 
 pub mod chat_protocol;
 pub mod dspark;
+pub mod glimmer_cache;
 pub mod glimmer_model;
 pub mod glimmer_chat_protocol;
 pub mod glimmer_dflash2;
@@ -17,6 +18,7 @@ pub mod speculator;
 
 pub use chat_protocol::*;
 pub use dspark::*;
+pub use glimmer_cache::*;
 pub use glimmer_model::*;
 pub use glimmer_chat_protocol::*;
 pub use glimmer_dflash2::*;

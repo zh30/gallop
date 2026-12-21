@@ -27,6 +27,8 @@ pub struct GlimmerTextConfig {
     pub max_position_embeddings: usize,
     pub sliding_window: usize,
     pub rms_norm_eps: f32,
+    #[serde(default = "default_post_norm_eps")]
+    pub post_norm_eps: f32,
     #[serde(default)]
     pub layer_types: Vec<String>,
     #[serde(default)]
@@ -43,11 +45,14 @@ pub struct GlimmerTextConfig {
     pub pad_token_id: u32,
 }
 
+fn default_post_norm_eps() -> f32 {
+    1e-8
+}
 fn default_qk_scale() -> f32 {
     3.87
 }
 fn default_output_mult() -> f32 {
-    0.196_116_13
+    0.196_116_135_138_184_04
 }
 fn default_logit_softcap() -> f32 {
     20.0
@@ -119,9 +124,15 @@ impl GlimmerConfig {
         })?;
         let text_config: GlimmerTextConfig = serde_json::from_value(tc_val.clone())?;
         let eos = text_config.eos_token_id;
+        // Official Muse Glimmer 1.5 generation_config.json uses eos_token_id = [200001, 200008]
+        // (<|end_of_text|> and <|eot|>).
+        let mut stop_token_ids = vec![eos];
+        if eos == 200_001 {
+            stop_token_ids.push(200_008);
+        }
         Ok(Self {
             model_type,
-            stop_token_ids: vec![eos],
+            stop_token_ids,
             text_config,
         })
     }
@@ -155,8 +166,30 @@ impl GlimmerModelFiles {
 
     fn open_with_options(model_dir: impl AsRef<Path>, text_only: bool) -> Result<Self, WeightsError> {
         let dir = model_dir.as_ref().to_path_buf();
-        let config = GlimmerConfig::from_file(dir.join("config.json"))
+        let mut config = GlimmerConfig::from_file(dir.join("config.json"))
             .map_err(|e| WeightsError::SafeTensors(format!("glimmer config: {e}")))?;
+        let gen_cfg_path = dir.join("generation_config.json");
+        if gen_cfg_path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&gen_cfg_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = val.get("eos_token_id").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(id) = item.as_u64() {
+                                let id = id as u32;
+                                if !config.stop_token_ids.contains(&id) {
+                                    config.stop_token_ids.push(id);
+                                }
+                            }
+                        }
+                    } else if let Some(id) = val.get("eos_token_id").and_then(|v| v.as_u64()) {
+                        let id = id as u32;
+                        if !config.stop_token_ids.contains(&id) {
+                            config.stop_token_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
 
         let index_path = dir.join("model.safetensors.index.json");
         let shard_files: Vec<PathBuf> = if index_path.exists() {
@@ -275,6 +308,109 @@ impl GlimmerModelFiles {
             }
         }
         (bytes / (1024 * 1024)).max(self.gpu_weights_mib())
+    }
+}
+
+/// DFlash-2 configuration from `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/config.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlimmerDflash2SubConfig {
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    pub target_layer_ids: Vec<usize>,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlimmerDflash2Config {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    pub vocab_size: usize,
+    #[serde(default = "default_dflash_window")]
+    pub sliding_window: usize,
+    #[serde(default = "default_dflash_theta")]
+    pub rope_theta: f32,
+    pub dflash_config: GlimmerDflash2SubConfig,
+}
+
+fn default_dflash_window() -> usize {
+    2048
+}
+fn default_dflash_theta() -> f32 {
+    500_000.0
+}
+
+impl GlimmerDflash2Config {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
+        let raw = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| SpecError::Io(path.as_ref().display().to_string(), e))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        let mut cfg: Self = serde_json::from_value(val.clone())?;
+        if let Some(theta) = val
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("rope_theta"))
+            .and_then(|v| v.as_f64())
+        {
+            cfg.rope_theta = theta as f32;
+        }
+        Ok(cfg)
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.num_key_value_heads * self.head_dim
+    }
+}
+
+/// Zero-copy mmap bundle for `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.75 GB).
+pub struct GlimmerDflash2Files {
+    pub dir: PathBuf,
+    pub config: GlimmerDflash2Config,
+    pub shard: MappedSafetensors,
+}
+
+impl GlimmerDflash2Files {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, WeightsError> {
+        let dir = dir.as_ref().to_path_buf();
+        let config = GlimmerDflash2Config::from_file(dir.join("config.json"))
+            .map_err(|e| WeightsError::SafeTensors(format!("dflash2 config: {e}")))?;
+        let shard = MappedSafetensors::open(dir.join("model.safetensors"))?;
+        Ok(Self { dir, config, shard })
+    }
+
+    /// Auto-discover sibling `<model_dir>-assistant` or child `<model_dir>/assistant`.
+    pub fn discover_for_model(model_dir: &Path) -> Option<PathBuf> {
+        let child = model_dir.join("assistant");
+        if child.join("model.safetensors").exists() && child.join("config.json").exists() {
+            return Some(child);
+        }
+        if let Some(parent) = model_dir.parent() {
+            if let Some(name) = model_dir.file_name().and_then(|s| s.to_str()) {
+                let sibling = parent.join(format!("{name}-assistant"));
+                if sibling.join("model.safetensors").exists() && sibling.join("config.json").exists() {
+                    return Some(sibling);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get(&self, name: &str) -> Result<&TensorSpan, WeightsError> {
+        self.shard.get(name)
+    }
+
+    pub fn size_mib(&self) -> u64 {
+        (self.shard.byte_len() as u64) / (1024 * 1024)
     }
 }
 
