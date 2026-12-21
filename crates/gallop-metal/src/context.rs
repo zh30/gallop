@@ -12,6 +12,7 @@ use thiserror::Error;
 
 const INKLING2_MSL_SOURCE: &str = include_str!("../shaders/inkling2_kernels.metal");
 const QWEN4_MSL_SOURCE: &str = include_str!("../shaders/qwen4_kernels.metal");
+const GLIMMER_MSL_SOURCE: &str = include_str!("../shaders/glimmer_kernels.metal");
 
 #[derive(Debug, Error)]
 pub enum MetalError {
@@ -301,6 +302,75 @@ impl MetalContext {
         for name in qwen4_kernel_names {
             let fn_name = NSString::from_str(name);
             let func = qwen4_library
+                .newFunctionWithName(&fn_name)
+                .ok_or_else(|| MetalError::MissingFunction(name.to_string()))?;
+            let pso = device
+                .newComputePipelineStateWithFunction_error(&func)
+                .map_err(|e| {
+                    MetalError::PipelineCreation(
+                        name.to_string(),
+                        e.localizedDescription().to_string(),
+                    )
+                })?;
+            pipelines.insert(name.to_string(), pso);
+        }
+
+        let glimmer_src = NSString::from_str(GLIMMER_MSL_SOURCE);
+        let glimmer_opts = MTLCompileOptions::new();
+        let glimmer_library = device
+            .newLibraryWithSource_options_error(&glimmer_src, Some(&glimmer_opts))
+            .map_err(|e| {
+                MetalError::ShaderCompile(format!("glimmer: {}", e.localizedDescription()))
+            })?;
+        let glimmer_kernel_names = [
+            "glimmer_embed_frac_q4_f32",
+            "glimmer_rmsnorm_quant_f32",
+            "glimmer_post_norm_add_pre_norm_quant_f32",
+            "glimmer_post_norm_add_f32",
+            "glimmer_dynamic_quant_int8_f32",
+            "glimmer_matmul_frac_q4_qmv_fast_f32",
+            "glimmer_matmul_frac_q4_fused4_qmv_fast_f32",
+            "glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32",
+            "glimmer_matmul_frac_q4_mma8x32_a8_f32",
+            "glimmer_matmul_frac_q4_mma8x32_fused4_a8_f32",
+            "glimmer_matmul_frac_q4_mma8x16_fused2_silu_a8_f32",
+            "glimmer_matmul_frac_q4_u4_2row_f32",
+            "glimmer_matmul_frac_q4_fused4_f32",
+            "glimmer_matmul_frac_q4_fused2_silu_f32",
+            "glimmer_matmul_frac_q4_mma16x32_f32",
+            "glimmer_matmul_frac_q4_mma16x32_a8_f32",
+            "glimmer_matmul_frac_q4_mma16x16_fused2_silu_f32",
+            "glimmer_matmul_frac_q4_mma16x32_fused4_f32",
+            "glimmer_matmul_frac_q4_mma32x64_f32",
+            "glimmer_matmul_frac_q4_mma64x64_f32",
+            "glimmer_qk_norm_rope_kv_write_f16",
+            "glimmer_gqa_decode_splitk_f16",
+            "glimmer_gqa_decode_reduce_f32",
+            "glimmer_gqa_prefill_f16",
+            "glimmer_sigmoid_gate_mul_quant_f32",
+            "glimmer_silu_mul_quant_f32",
+            "glimmer_logit_softcapping_f32",
+            "glimmer_argmax_pass1_f32",
+            "glimmer_argmax_pass2_f32",
+            "glimmer_bf16_matmul_mma32x64_f32",
+            "glimmer_bf16_matmul_mma16x64_f32",
+            "glimmer_dflash2_grouped_conv_f32",
+            "glimmer_dflash2_qk_norm_rope_f32",
+            "glimmer_dflash2_attn_f16",
+            "glimmer_topk16_pass1_f32",
+            "glimmer_topk16_pass2_f32",
+            "glimmer_gqa_flash_prefill_f16",
+            "glimmer_gqa_flash_verify_splitk_f16",
+            "glimmer_gqa_flash_verify_reduce_f32",
+            "glimmer_dflash2_flash_attn_f16",
+            "glimmer_verify_softmax_stats_pass1_f32",
+            "glimmer_verify_softmax_stats_pass2_f32",
+            "glimmer_verify_sample_residual_pass1_f32",
+            "glimmer_verify_sample_residual_pass2_f32",
+        ];
+        for name in glimmer_kernel_names {
+            let fn_name = NSString::from_str(name);
+            let func = glimmer_library
                 .newFunctionWithName(&fn_name)
                 .ok_or_else(|| MetalError::MissingFunction(name.to_string()))?;
             let pso = device

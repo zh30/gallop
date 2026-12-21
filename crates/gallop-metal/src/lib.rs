@@ -5,10 +5,12 @@
 //! `MTLResidencySet` pinning, and minimal command buffer batching.
 
 pub mod context;
+pub mod glimmer_kernels;
 pub mod kernels;
 pub mod qwen4_kernels;
 
 pub use context::*;
+pub use glimmer_kernels::*;
 pub use kernels::*;
 pub use objc2::runtime::ProtocolObject;
 pub use qwen4_kernels::*;

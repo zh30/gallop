@@ -58,6 +58,7 @@ struct GallopControlCenter {
     velocity_fx: VelocityFxState,
     preview_generating: bool,
     prefill_frame_scheduled: bool,
+    model_dropdown_open: bool,
 }
 
 impl GallopControlCenter {
@@ -152,6 +153,7 @@ impl GallopControlCenter {
             velocity_fx: VelocityFxState::new(),
             preview_generating,
             prefill_frame_scheduled: false,
+            model_dropdown_open: false,
         }
     }
 
@@ -283,6 +285,7 @@ impl GallopControlCenter {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
+                this.model_dropdown_open = false;
                 cx.notify();
             }))
             .child(label)
@@ -626,6 +629,10 @@ impl GallopControlCenter {
             .and_then(|s| s.active_architecture)
             .map(|a| a == ModelArchitecture::Qwen4Moe)
             .unwrap_or(false);
+        let is_glimmer = snap
+            .and_then(|s| s.active_architecture)
+            .map(|a| a == ModelArchitecture::MuseGlimmer15)
+            .unwrap_or(false);
         let ple_mib = snap.map(|s| s.memory.ple_mmap_mib).unwrap_or(0) as f32;
 
         let (cell3_label, cell3_val, cell3_sub) = if is_qwen4 {
@@ -634,6 +641,39 @@ impl GallopControlCenter {
                 "QSA + DeltaNet".to_string(),
                 format!("MMap PLE {:.1} GB (SSD)", ple_mib / 1024.0),
             )
+        } else if is_glimmer {
+            let df_val = snap
+                .map(|s| {
+                    if !s.dspark.enabled {
+                        "Off".into()
+                    } else if s.dspark.loaded {
+                        if s.dspark.speedup_multiplier > 1.05 {
+                            format!("{:.2}×", s.dspark.speedup_multiplier)
+                        } else {
+                            "Active".into()
+                        }
+                    } else {
+                        "Dense INT4".into()
+                    }
+                })
+                .unwrap_or_else(|| "Dense INT4".into());
+            let df_sub = snap
+                .map(|s| {
+                    if s.dspark.loaded {
+                        if s.dspark.total_draft_steps > 0 {
+                            format!(
+                                "dflash2 · {:.1} acc/step · {:.0} MB",
+                                s.dspark.avg_accepted_tokens, s.memory.dspark_mib
+                            )
+                        } else {
+                            format!("dflash2 · {:.0} MB", s.memory.dspark_mib)
+                        }
+                    } else {
+                        "SWA-2048 + Global NoPE".into()
+                    }
+                })
+                .unwrap_or_else(|| "SWA-2048 + Global NoPE".into());
+            ("DFLASH-2 SPECULATOR", df_val, df_sub)
         } else {
             let dspark_val = snap
                 .map(|s| {
@@ -1117,7 +1157,7 @@ impl GallopControlCenter {
                         }, cx),
                     )),
             )
-            // Compact Multi-Model Switcher & Daemon Card (~74px)
+            // Compact Multi-Model Dropdown Switcher & Daemon Card (~72px)
             .child({
                 let models = self
                     .telemetry
@@ -1129,66 +1169,83 @@ impl GallopControlCenter {
                     .as_ref()
                     .map(|t| t.active_model_id.clone())
                     .unwrap_or_default();
+                let active_name_fallback = self
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.active_model_name.clone())
+                    .unwrap_or_default();
+                let active_model = models.iter().find(|m| m.is_active || m.id == active_id);
+                let active_label = active_model
+                    .map(|m| m.display_name.clone())
+                    .or_else(|| (!active_name_fallback.is_empty()).then_some(active_name_fallback))
+                    .unwrap_or_else(|| model_dir_str.clone());
+                let has_models = !models.is_empty();
+                let is_open = self.model_dropdown_open && has_models;
+                let dot_online = self.daemon_online && active_model.is_some();
 
-                let mut model_pills = seg_box();
-                if models.is_empty() {
-                    model_pills = model_pills.child(
+                let dropdown_trigger = div()
+                    .id("model-dropdown-trigger")
+                    .w(px(320.0))
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(rgba(0x090B10B8))
+                    .border_1()
+                    .border_color(if is_open {
+                        rgba(0x38BDF8AA)
+                    } else {
+                        rgba(0xFFFFFF22)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .when(has_models, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgba(0xFFFFFF38)).bg(rgba(0x0F131DD8)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_dropdown_open = !this.model_dropdown_open;
+                                cx.notify();
+                            }))
+                    })
+                    .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .text_size(px(11.5))
-                            .text_color(rgba(0xCBD5E1BB))
-                            .child(model_dir_str.clone()),
-                    );
-                } else {
-                    for (idx, m) in models.into_iter().enumerate() {
-                        let is_act = m.is_active || m.id == active_id;
-                        let m_id = m.id.clone();
-                        let m_label = m.display_name.clone();
-                        let pill_id = SharedString::from(format!("model-pill-{idx}"));
-                        model_pills = model_pills.child(
-                            div()
-                                .id(pill_id)
-                                .px(px(11.0))
-                                .py(px(4.5))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .font_weight(if is_act {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .bg(if is_act {
-                                    rgba(0xFFFFFF2E)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_color(if is_act {
-                                    rgba(0xFFFFFFFF)
-                                } else {
-                                    rgba(0xCBD5E1BB)
-                                })
-                                .hover(move |s| {
-                                    if is_act {
-                                        s
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(3.0))
+                                    .bg(if dot_online {
+                                        rgba(0x30D158FF)
                                     } else {
-                                        s.text_color(rgba(0xFFFFFFFF))
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let id = m_id.clone();
-                                    let lbl = m_label.clone();
-                                    this.send_cmd_async(
-                                        IpcRequest::SelectModel { model_id: id },
-                                        format!("Switching to {lbl}..."),
-                                        cx,
-                                    );
-                                }))
-                                .child(m.display_name),
-                        );
-                    }
-                }
+                                        rgba(0x64748BFF)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .child(active_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xCBD5E1CC))
+                            .child(if is_open { "▴" } else { "▾" }),
+                    );
 
                 Self::glass_card()
                     .px(px(20.0))
@@ -1196,11 +1253,13 @@ impl GallopControlCenter {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -1208,11 +1267,12 @@ impl GallopControlCenter {
                                     .text_color(rgba(0xCBD5E1B8))
                                     .child("LOCAL MODEL (EXCLUSIVE HOT-SWAP)"),
                             )
-                            .child(model_pills),
+                            .child(dropdown_trigger),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(8.0))
                             .child(Self::render_ghost_pill(
@@ -1565,6 +1625,137 @@ impl Render for GallopControlCenter {
                                 .into_any_element()
                             }),
                     ),
+            )
+            // Upward-Opening Local Model Dropdown Overlay (root level so overflow_hidden never clips it)
+            .when(
+                self.model_dropdown_open && self.active_tab == ActiveTab::Engine,
+                |parent| {
+                    let models = self
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.available_models.clone())
+                        .unwrap_or_default();
+                    let active_id = self
+                        .telemetry
+                        .as_ref()
+                        .map(|t| t.active_model_id.clone())
+                        .unwrap_or_default();
+                    if models.is_empty() {
+                        return parent;
+                    }
+                    let mut menu = div()
+                        .id("model-dropdown-menu")
+                        .absolute()
+                        .left(px(44.0))
+                        .bottom(px(124.0))
+                        .w(px(340.0))
+                        .rounded(px(12.0))
+                        .bg(rgba(0x141720FA))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF28))
+                        .shadow_lg()
+                        .p(px(5.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+
+                    for (idx, m) in models.into_iter().enumerate() {
+                        let is_act = m.is_active || m.id == active_id;
+                        let m_id = m.id.clone();
+                        let m_label = m.display_name.clone();
+                        let size_label = format!("{:.1} GB", m.disk_size_mib as f32 / 1024.0);
+                        let opt_id = SharedString::from(format!("model-opt-{idx}"));
+                        menu = menu.child(
+                            div()
+                                .id(opt_id)
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .bg(if is_act {
+                                    rgba(0xFFFFFF22)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(rgba(0xFFFFFF16)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.model_dropdown_open = false;
+                                    if !is_act {
+                                        this.send_cmd_async(
+                                            IpcRequest::SelectModel {
+                                                model_id: m_id.clone(),
+                                            },
+                                            format!("Switching to {m_label}..."),
+                                            cx,
+                                        );
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgba(0x38BDF8FF))
+                                                .child(if is_act { "✓" } else { "" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_act {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if is_act {
+                                                    rgba(0xFFFFFFFF)
+                                                } else {
+                                                    rgba(0xE2E8F0E0)
+                                                })
+                                                .child(m.display_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(SharedString::from("SF Mono"))
+                                        .text_size(px(10.5))
+                                        .text_color(rgba(0x94A3B8CC))
+                                        .child(size_label),
+                                ),
+                        );
+                    }
+
+                    parent
+                        .child(
+                            div()
+                                .id("model-dropdown-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model_dropdown_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(menu)
+                },
             )
             // Floating Overlay Toast (absolute positioned — NEVER shifts layout!)
             .when_some(self.toast.as_ref(), |parent, toast| {

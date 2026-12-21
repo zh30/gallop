@@ -94,6 +94,9 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
                         "thinkingmachines-local".into()
                     }
                     gallop_protocol::ModelArchitecture::Qwen4Moe => "qwen-local".into(),
+                    gallop_protocol::ModelArchitecture::MuseGlimmer15 => {
+                        "muse-glimmer-local".into()
+                    }
                 },
                 context_window: snap.config.max_context_tokens.min(m.recommended_context),
             })

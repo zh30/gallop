@@ -16,6 +16,7 @@ pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
 pub enum ModelArchitecture {
     Inkling2Mini,
     Qwen4Moe,
+    MuseGlimmer15,
 }
 
 impl ModelArchitecture {
@@ -23,6 +24,7 @@ impl ModelArchitecture {
         match self {
             Self::Inkling2Mini => "Inkling-2 Loop MoE",
             Self::Qwen4Moe => "Qwen4 MoE + DeltaNet + QSA",
+            Self::MuseGlimmer15 => "Muse Glimmer 1.5 30B INT4",
         }
     }
 
@@ -30,6 +32,7 @@ impl ModelArchitecture {
         match self {
             Self::Inkling2Mini => "inkling-2-mini",
             Self::Qwen4Moe => "qwen4-35b-a3b",
+            Self::MuseGlimmer15 => "muse-glimmer-1.5-30b-int4",
         }
     }
 

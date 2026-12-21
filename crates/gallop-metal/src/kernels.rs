@@ -3130,6 +3130,32 @@ impl<'a> KernelDispatcher<'a> {
         cb.commit();
         cb.waitUntilCompleted();
     }
+
+    /// Execute two back-to-back Metal command buffers with CPU/GPU overlap:
+    /// commits CB1 immediately so the GPU starts executing while the CPU encodes CB2,
+    /// then waits for CB2 completion (Metal FIFO guarantees CB1 finishes before CB2 starts).
+    pub fn run_2cb_sync<F1, F2>(&self, first: F1, second: F2)
+    where
+        F1: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+        F2: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+    {
+        let cb1 = self.ctx.new_command_buffer();
+        let enc1 = cb1
+            .computeCommandEncoder()
+            .expect("Metal compute encoder 1 failed");
+        first(&enc1);
+        enc1.endEncoding();
+        cb1.commit();
+
+        let cb2 = self.ctx.new_command_buffer();
+        let enc2 = cb2
+            .computeCommandEncoder()
+            .expect("Metal compute encoder 2 failed");
+        second(&enc2);
+        enc2.endEncoding();
+        cb2.commit();
+        cb2.waitUntilCompleted();
+    }
 }
 
 #[cfg(test)]

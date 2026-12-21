@@ -2239,6 +2239,7 @@ dependencies = [
  "gallop-weights",
  "half",
  "libc",
+ "objc2",
  "objc2-metal",
  "parking_lot",
  "rand 0.9.5",
