@@ -1,0 +1,14 @@
+{
+  "hardware": "Apple M2 Max (38-core GPU, 64 GB UMA, ~305 GB/s effective BW)",
+  "max_regression_pct": 5.0,
+  "updated_at": "2026-12-24",
+  "benchmarks": {
+    "qwen4_b1_decode_tok_s": 74.0,
+    "qwen4_gpu_argmax_tok_s": 77.9,
+    "qwen4_spec_code_tok_s": 98.84,
+    "qwen4_mtp_new_code_tok_s": 80.42,
+    "inkling2_b1_seq64_tok_s": 45.27,
+    "inkling2_b1_seq19k_tok_s": 41.47,
+    "glimmer_dflash2_code_adapt_tok_s": 40.61
+  }
+}

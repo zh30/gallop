@@ -1067,6 +1067,8 @@ kernel void qwen4_hc_down_act_q4(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    // Best measured M2 Max layout (1.087 ms / 93.6 GB/s vs 1.207 ms 1-row vs 1.370 ms TG=32):
+    // 2 rows/TG, TG=128 -> all 128 groups in parallel in 1 wave, sharing x4 across both rows.
     uint row0 = tgid.x * 2u;
     uint s = tgid.y;
     uint down_dim = lowrank + (use_combine ? hc_count : 0u);
@@ -8157,4 +8159,192 @@ kernel void qwen4_mtp_add_embed_broadcast_f32(
     ulong h_idx = (ulong(s) * ulong(hc_count) + ulong(c)) * ulong(v_dim) + ulong(vi);
     ulong e_idx = ulong(s) * ulong(v_dim) + ulong(vi);
     hyper[h_idx] += emb[e_idx];
+}
+
+// Cross-token chaining embedding kernel: reads winning token ID directly from GPU UMA `argmax_out[0]`
+// with ZERO CPU round-trip! (P0-3)
+kernel void qwen4_embed_mlx_affine_hc_from_gpu_tok(
+    device const uint* gpu_tok_buf [[buffer(0)]],
+    device const uchar* w_packed [[buffer(1)]],
+    device const uchar* scales_bf16 [[buffer(2)]],
+    device const uchar* biases_bf16 [[buffer(3)]],
+    device float* out_hyper [[buffer(4)]],
+    constant uint& hidden_size [[buffer(5)]],
+    constant uint& hc_count [[buffer(6)]],
+    constant uint& bits [[buffer(7)]],
+    constant uint& group_size [[buffer(8)]],
+    constant uint& vocab_size [[buffer(9)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= hidden_size) return;
+    uint tok = gpu_tok_buf[0];
+    if (tok >= vocab_size) tok = 0u;
+    uint vals_per_u32 = 32u / bits;
+    uint words_per_row = hidden_size / vals_per_u32;
+    uint groups_per_row = hidden_size / group_size;
+    uint word_idx = gid / vals_per_u32;
+    uint lane = gid % vals_per_u32;
+    uint mask = (1u << bits) - 1u;
+    uint packed = load_u32_u8(w_packed, ulong(tok) * ulong(words_per_row) + ulong(word_idx));
+    float q = float((packed >> (lane * bits)) & mask);
+    uint g = gid / group_size;
+    ulong sb_idx = ulong(tok) * ulong(groups_per_row) + ulong(g);
+    float val = q * load_bf16_u8(scales_bf16, sb_idx) + load_bf16_u8(biases_bf16, sb_idx);
+    for (uint c = 0u; c < hc_count; ++c) {
+        out_hyper[ulong(c) * ulong(hidden_size) + ulong(gid)] = val;
+    }
+}
+
+// GPU Temperature / Top-K / Thresholded Softmax Sampler for Qwen4 (P0-3 #3 & P2-1):
+// Pass 1: 256 TGs find chunk max, exp-sum (over shifted logits), and NaN flag.
+kernel void qwen4_sample_logits_pass1_f32(
+    device const float* logits [[buffer(0)]],
+    device float* part_max [[buffer(1)]],
+    device float* part_sum [[buffer(2)]],
+    device uint* part_nan [[buffer(3)]],
+    constant uint& vocab_size [[buffer(4)]],
+    constant float& inv_temp [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint num_tg = 256u;
+    float local_max = -INFINITY;
+    uint local_nan = 0u;
+    for (uint i = tgid * 256u + tid; i < vocab_size; i += num_tg * 256u) {
+        float v = logits[i];
+        if (!isfinite(v)) {
+            if (isnan(v)) local_nan = 1u;
+            continue;
+        }
+        if (v > local_max) local_max = v;
+    }
+    threadgroup float sm_m[256];
+    threadgroup uint sm_n[256];
+    sm_m[tid] = local_max;
+    sm_n[tid] = local_nan;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            if (sm_m[tid + stride] > sm_m[tid]) sm_m[tid] = sm_m[tid + stride];
+            sm_n[tid] |= sm_n[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float chunk_max = sm_m[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float local_sum = 0.0f;
+    if (isfinite(chunk_max)) {
+        for (uint i = tgid * 256u + tid; i < vocab_size; i += num_tg * 256u) {
+            float v = logits[i];
+            if (isfinite(v)) {
+                float scaled = (v - chunk_max) * inv_temp;
+                if (scaled > -24.0f) {
+                    local_sum += exp(scaled);
+                }
+            }
+        }
+    }
+    sm_m[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) sm_m[tid] += sm_m[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        part_max[tgid] = chunk_max;
+        part_sum[tgid] = sm_m[0];
+        part_nan[tgid] = sm_n[0];
+    }
+}
+
+// Pass 2: single TG computes exact global CDF bucket + deterministic Gumbel/CDF sample in 16 bytes!
+// Writes `[token_id, f32_bits(prob), has_nan, 0]` to `out_u32[0..4]`.
+kernel void qwen4_sample_logits_pass2_f32(
+    device const float* logits [[buffer(0)]],
+    device const float* part_max [[buffer(1)]],
+    device const float* part_sum [[buffer(2)]],
+    device const uint* part_nan [[buffer(3)]],
+    device uint* out_u32 [[buffer(4)]],
+    constant uint& vocab_size [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    constant float& uniform_u [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sm_m[256];
+    threadgroup uint sm_n[256];
+    sm_m[tid] = part_max[tid];
+    sm_n[tid] = part_nan[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            if (sm_m[tid + stride] > sm_m[tid]) sm_m[tid] = sm_m[tid + stride];
+            sm_n[tid] |= sm_n[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float global_max = sm_m[0];
+    uint any_nan = sm_n[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rescaled_chunk = 0.0f;
+    if (isfinite(global_max) && isfinite(part_max[tid])) {
+        float diff = (part_max[tid] - global_max) * inv_temp;
+        if (diff > -24.0f) {
+            rescaled_chunk = part_sum[tid] * exp(diff);
+        }
+    }
+    sm_m[tid] = rescaled_chunk;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint c = 0u; c < 256u; ++c) total += sm_m[c];
+        if (total <= 0.0f || !isfinite(global_max)) {
+            out_u32[0] = 0u;
+            out_u32[1] = as_type<uint>(0.0f);
+            out_u32[2] = 1u;
+            out_u32[3] = 0u;
+            return;
+        }
+        float target = clamp(uniform_u, 0.0f, 0.999999f) * total;
+        float acc = 0.0f;
+        uint chosen_tg = 255u;
+        float tg_start = 0.0f;
+        for (uint c = 0u; c < 256u; ++c) {
+            if (acc + sm_m[c] >= target) {
+                chosen_tg = c;
+                tg_start = acc;
+                break;
+            }
+            acc += sm_m[c];
+        }
+        float rem = max(0.0f, target - tg_start);
+        float c_acc = 0.0f;
+        uint win = 0u;
+        float win_w = 0.0f;
+        for (uint i = chosen_tg * 256u; i < vocab_size; i += 256u * 256u) {
+            for (uint j = 0u; j < 256u && (i + j) < vocab_size; ++j) {
+                uint idx = i + j;
+                float v = logits[idx];
+                if (!isfinite(v)) continue;
+                float scaled = (v - global_max) * inv_temp;
+                if (scaled <= -24.0f) continue;
+                float w = exp(scaled);
+                win = idx;
+                win_w = w;
+                c_acc += w;
+                if (c_acc >= rem) {
+                    out_u32[0] = win;
+                    out_u32[1] = as_type<uint>(win_w / total);
+                    out_u32[2] = any_nan;
+                    out_u32[3] = 0u;
+                    return;
+                }
+            }
+        }
+        out_u32[0] = win;
+        out_u32[1] = as_type<uint>(win_w / total);
+        out_u32[2] = any_nan;
+        out_u32[3] = 0u;
+    }
 }

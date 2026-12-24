@@ -53,7 +53,7 @@ fn main() -> Result<()> {
     println!("========================================================================");
     println!(
         " Pipelines: {} | Model Load: {:.0} ms | Max Working Set: {} MiB",
-        ctx.pipelines.len(),
+        gallop_metal::ShaderFamily::Inkling2.kernel_names().len(),
         load_ms,
         ctx.recommended_max_working_set_bytes / (1024 * 1024)
     );
@@ -128,11 +128,12 @@ fn main() -> Result<()> {
     }
     let short_ms = (t_s.elapsed().as_secs_f64() * 1000.0) / dec_iters as f64;
     let short_tps = 1000.0 / short_ms;
+    // Active weight bytes read per B=1 decode @ seq=64: Attn Q4_0 (0.77) + MoE (1.84) + Unembed Q8_0 (0.49) + Norms/Conv/Router (~0.15) = ~3.25 GB.
     println!(
         " [DEC-64]  B=1 @ seq=64    : {:6.2} ms/tok | {:6.2} tok/s | eff BW {:.1} GB/s",
         short_ms,
         short_tps,
-        5.49 * short_tps
+        3.25 * short_tps
     );
 
     // ------------------------------------------------------------------------
@@ -149,10 +150,12 @@ fn main() -> Result<()> {
     }
     let long_ms = (t_l.elapsed().as_secs_f64() * 1000.0) / long_iters as f64;
     let long_tps = 1000.0 / long_ms;
+    // Active bytes @ seq=19K: 3.25 GB weights + 0.79 GB KV scan = 4.04 GB.
     println!(
-        " [DEC-19K] B=1 @ seq=19000 : {:6.2} ms/tok | {:6.2} tok/s | attn_delta {:+.2} ms",
+        " [DEC-19K] B=1 @ seq=19000 : {:6.2} ms/tok | {:6.2} tok/s | eff BW {:.1} GB/s | attn_delta {:+.2} ms",
         long_ms,
         long_tps,
+        4.04 * long_tps,
         long_ms - short_ms
     );
 

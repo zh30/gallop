@@ -31,7 +31,7 @@ fn canonical_json_compact(val: &Value) -> String {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(k).unwrap());
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
                 out.push(':');
                 out.push_str(&canonical_json_compact(v));
             }
@@ -49,7 +49,7 @@ fn canonical_json_compact(val: &Value) -> String {
             out.push(']');
             out
         }
-        other => serde_json::to_string(other).unwrap(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
     }
 }
 
@@ -219,7 +219,8 @@ pub fn render_inkling2_prompt(
                     let parsed_args: Value = serde_json::from_str(&tc.function.arguments)
                         .unwrap_or_else(|_| Value::Object(Map::new()));
                     let args_json = canonical_json_compact(&parsed_args);
-                    let name_json = serde_json::to_string(&tc.function.name).unwrap();
+                    let name_json = serde_json::to_string(&tc.function.name)
+                        .unwrap_or_else(|_| "\"\"".to_string());
                     out.push_str(TOK_MSG_MODEL);
                     out.push_str(&tc.function.name);
                     out.push_str(TOK_INVOKE_TOOL_JSON);

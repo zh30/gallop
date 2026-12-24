@@ -1071,9 +1071,12 @@ impl Inkling2MetalModel {
 
         let disp = KernelDispatcher::new(&self.ctx);
         let cb = self.ctx.new_command_buffer();
-        let enc = cb
-            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-            .expect("concurrent compute encoder");
+        let Some(enc) = cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        else {
+            return Err(ModelExecError::InvalidRequest(
+                "failed to create concurrent Metal compute encoder".into(),
+            ));
+        };
 
         // 0. Token Embedding + Embed RMSNorm -> scratch.hidden_a
         disp.encode_embed_rms_norm(
@@ -1278,7 +1281,11 @@ impl Inkling2MetalModel {
 
             // 1b. Cross-pass Rank-64 message controllers (3-way concurrent waves: 3 barriers vs 9!)
             if visit.has_cross_pass_ctrl {
-                let ctrls = lo.ctrls.expect("core layer controllers");
+                let Some(ctrls) = lo.ctrls else {
+                    return Err(ModelExecError::InvalidRequest(
+                        "missing core layer controllers for cross-pass visit".into(),
+                    ));
+                };
                 let ctrl_params = LoopCtrlParams {
                     hidden_size: h as u32,
                     rank: tc.loop_config.gate_rank as u32,
@@ -1731,7 +1738,12 @@ impl Inkling2MetalModel {
                 );
                 KernelDispatcher::barrier(&enc);
 
-                let c = lo.ctrls.expect("core layer controllers")[3];
+                let Some(ctrls) = lo.ctrls else {
+                    return Err(ModelExecError::InvalidRequest(
+                        "missing core layer controllers for post-attn visit".into(),
+                    ));
+                };
+                let c = ctrls[3];
                 disp.encode_loop_ctrl_gate(
                     &enc,
                     (&self.scratch.mixed_inputs, 0),

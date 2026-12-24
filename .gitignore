@@ -1,4 +1,5 @@
 /target/
+/gallop/
 **/*.rs.bk
 *.pdb
 .DS_Store

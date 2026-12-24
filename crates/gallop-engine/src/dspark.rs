@@ -572,10 +572,9 @@ impl DsparkMetalModel {
         if num_tokens == 0 || start_pos + num_tokens > self.max_ctx {
             return;
         }
-        let mtp_buf = target_model
-            .dspark_buf
-            .as_ref()
-            .expect("dspark_buf present");
+        let Some(mtp_buf) = target_model.dspark_buf.as_ref() else {
+            return;
+        };
         let disp = KernelDispatcher::new(&self.ctx);
         let h = self.cfg.hidden_size;
         let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -698,10 +697,12 @@ impl DsparkMetalModel {
         rng: &mut impl Rng,
     ) -> DraftProposal {
         let k_draft = k_draft.clamp(1, self.cfg.block_size - 1);
-        let mtp_buf = target_model
-            .dspark_buf
-            .as_ref()
-            .expect("dspark_buf present");
+        let Some(mtp_buf) = target_model.dspark_buf.as_ref() else {
+            return DraftProposal {
+                draft_tokens: Vec::new(),
+                draft_probs: Vec::new(),
+            };
+        };
         let disp = KernelDispatcher::new(&self.ctx);
 
         let h = self.cfg.hidden_size;
@@ -1129,7 +1130,7 @@ fn sample_softmax_with_prob(logits: &[f32], inv_t: f32, rng: &mut impl Rng) -> (
             return (id, e / sum);
         }
     }
-    let &(id, e) = cands.last().unwrap();
+    let &(id, e) = cands.last().unwrap_or(&(0, 1.0));
     (id, e / sum)
 }
 

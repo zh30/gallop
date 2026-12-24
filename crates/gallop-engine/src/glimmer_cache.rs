@@ -6,13 +6,17 @@
 //! + DFlash-2 ~42 MiB), restoring from NVMe SSD in <100 ms across `gallopd` restarts and
 //! `Glimmer <-> Qwen4` hot-swaps!
 
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use crate::prefix_cache::{
+    open_reader_nocache, read_u32_checked, write_atomic_nocache, PrefixCacheBackend,
+    PrefixCacheSummary, KERNEL_LAYOUT_VERSION,
+};
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const GGKV_MAGIC: &[u8; 8] = b"GGKV0001";
+const GGKV_MAGIC: &[u8; 8] = b"GGKV0002";
 const DEFAULT_L2_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB UMA
 const DEFAULT_L3_BUDGET_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB NVMe
 
@@ -365,42 +369,83 @@ fn read_vec_u16_layers(r: &mut impl Read) -> std::io::Result<Vec<Vec<u16>>> {
     Ok(out)
 }
 
+impl PrefixCacheBackend for GlimmerPrefixCache {
+    fn model_fingerprint(&self) -> u64 {
+        self.model_fingerprint
+    }
+
+    fn set_model_fingerprint(&mut self, fp: u64) {
+        GlimmerPrefixCache::set_model_fingerprint(self, fp);
+    }
+
+    fn trim_l2_to_budget(&mut self, max_bytes: usize) {
+        while self.l2_bytes() > max_bytes && !self.l2.is_empty() {
+            if let Some((idx, _)) = self
+                .l2
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.pinned, e.last_access))
+            {
+                self.l2.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn purge_l2(&mut self) {
+        self.l2.clear();
+    }
+
+    fn summary(&self) -> PrefixCacheSummary {
+        PrefixCacheSummary {
+            l2_entries: self.l2.len(),
+            l2_bytes: self.l2_bytes(),
+            l3_entries: self.l3.len(),
+            l3_bytes: self.l3_bytes(),
+        }
+    }
+}
+
 fn write_ggkv_atomic(
     path: &Path,
     model_fp: u64,
     snap: &GlimmerFullPrefixSnapshot,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("ggkv.tmp");
-    let f = File::create(&tmp)?;
-    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
-    w.write_all(GGKV_MAGIC)?;
-    write_u64(&mut w, model_fp)?;
-    write_u64(&mut w, snap.sliding_window as u64)?;
-    write_u64(&mut w, snap.tokens.len() as u64)?;
-    w.write_all(bytemuck::cast_slice(&snap.tokens))?;
+    write_atomic_nocache(path, &tmp, |w| {
+        w.write_all(GGKV_MAGIC)?;
+        w.write_all(&KERNEL_LAYOUT_VERSION.to_le_bytes())?;
+        write_u64(w, model_fp)?;
+        write_u64(w, snap.sliding_window as u64)?;
+        write_u64(w, snap.tokens.len() as u64)?;
+        w.write_all(bytemuck::cast_slice(&snap.tokens))?;
 
-    write_vec_u16_layers(&mut w, &snap.swa_k)?;
-    write_vec_u16_layers(&mut w, &snap.swa_v)?;
-    write_vec_u16_layers(&mut w, &snap.global_k)?;
-    write_vec_u16_layers(&mut w, &snap.global_v)?;
-    write_vec_u16_layers(&mut w, &snap.dflash_k)?;
-    write_vec_u16_layers(&mut w, &snap.dflash_v)?;
-
-    w.flush()?;
-    drop(w);
-    fs::rename(&tmp, path)?;
-    Ok(())
+        write_vec_u16_layers(w, &snap.swa_k)?;
+        write_vec_u16_layers(w, &snap.swa_v)?;
+        write_vec_u16_layers(w, &snap.global_k)?;
+        write_vec_u16_layers(w, &snap.global_v)?;
+        write_vec_u16_layers(w, &snap.dflash_k)?;
+        write_vec_u16_layers(w, &snap.dflash_v)?;
+        Ok(())
+    })
 }
 
 fn read_ggkv_header_tokens(path: &Path, expected_fp: u64) -> std::io::Result<Vec<u32>> {
-    let f = File::open(path)?;
-    let mut r = BufReader::new(f);
+    let mut r = open_reader_nocache(path)?;
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != GGKV_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad GGKV magic",
+        ));
+    }
+    let layout_ver = read_u32_checked(&mut r)?;
+    if layout_ver != KERNEL_LAYOUT_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GGKV kernel layout version mismatch",
         ));
     }
     let fp = read_u64(&mut r)?;
@@ -418,14 +463,20 @@ fn read_ggkv_header_tokens(path: &Path, expected_fp: u64) -> std::io::Result<Vec
 }
 
 fn read_ggkv_full(path: &Path, expected_fp: u64) -> std::io::Result<GlimmerFullPrefixSnapshot> {
-    let f = File::open(path)?;
-    let mut r = BufReader::with_capacity(4 * 1024 * 1024, f);
+    let mut r = open_reader_nocache(path)?;
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != GGKV_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad GGKV magic",
+        ));
+    }
+    let layout_ver = read_u32_checked(&mut r)?;
+    if layout_ver != KERNEL_LAYOUT_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GGKV kernel layout version mismatch",
         ));
     }
     let fp = read_u64(&mut r)?;

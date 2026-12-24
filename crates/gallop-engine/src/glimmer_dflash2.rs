@@ -241,6 +241,9 @@ pub struct GlimmerDflash2Model {
     pub selector_output_mult: f32,
     pub selector_softcap: f32,
     pub use_candidate_selector: bool,
+    /// Target model logit scaling (`output_multiplier`, `final_logit_softcapping`) for calibrated greedy confidence.
+    pub target_output_mult: f32,
+    pub target_softcap: f32,
     pub last_unary_abs_max: f32,
     pub last_dot_abs_max: f32,
 }
@@ -363,6 +366,8 @@ impl GlimmerDflash2Model {
             selector_output_mult: 1.0,
             selector_softcap: 0.0,
             use_candidate_selector: true,
+            target_output_mult: 0.19611613513818404,
+            target_softcap: 20.0,
             last_unary_abs_max: 0.0,
             last_dot_abs_max: 0.0,
         })
@@ -985,10 +990,11 @@ impl GlimmerDflash2Model {
                     }
                 }
             }
-            // Exact softmax probability of chosen draft token among Top-16 candidates (< 0.1 us/slot)
+            // Calibrated confidence probability for `choose_dflash2_verify_len` (greedy argmax untouched!)
+            let conf_scale = self.target_output_mult.max(1e-4);
             let mut sum_exp = 0.0f32;
             for &sc in &scores {
-                sum_exp += (sc - best_score).exp();
+                sum_exp += ((sc - best_score) * conf_scale).exp();
             }
             let top1_p = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
             let best_tok = cand_ids[s * top_k + best_idx];
@@ -1001,7 +1007,7 @@ impl GlimmerDflash2Model {
         (draft_tokens, slot_probs)
     }
 
-    fn walk_sampled(&self, anchor_tok: u32, temperature: f32, rng: &mut u64) -> Dflash2SampledDraft {
+    fn walk_sampled(&mut self, anchor_tok: u32, temperature: f32, rng: &mut u64) -> Dflash2SampledDraft {
         let cfg = &self.files.config;
         let n_draft = cfg.dflash_config.block_size - 1;
         let rank = cfg.dflash_config.selector_rank;
@@ -1027,6 +1033,8 @@ impl GlimmerDflash2Model {
         let mut cand_ids = Vec::with_capacity(n_draft);
         let mut q_probs = Vec::with_capacity(n_draft);
         let mut prev_tok = anchor_tok as usize;
+        let mut max_u = 0.0f32;
+        let mut max_d = 0.0f32;
 
         for s in 0..n_draft {
             let slot_ids = cand_ids_raw[s * top_k..(s + 1) * top_k].to_vec();
@@ -1046,6 +1054,7 @@ impl GlimmerDflash2Model {
                     if self.selector_softcap > 0.0 {
                         unary = self.selector_softcap * (unary / self.selector_softcap).tanh();
                     }
+                    max_u = max_u.max(unary.abs());
                     let next_row_ptr = unsafe { next_table.add(cid * rank * 2) };
                     let mut dot = 0.0f32;
                     for r in 0..rank {
@@ -1054,6 +1063,7 @@ impl GlimmerDflash2Model {
                         let nv = bf16::from_bits(u16::from_le_bytes([lo, hi])).to_f32();
                         dot += cond[r] * nv;
                     }
+                    max_d = max_d.max(dot.abs());
                     scores.push((unary + dot) * inv_t);
                 }
             } else {
@@ -1069,6 +1079,8 @@ impl GlimmerDflash2Model {
             q_probs.push(scores);
             prev_tok = picked_tok as usize;
         }
+        self.last_unary_abs_max = max_u;
+        self.last_dot_abs_max = max_d;
         Dflash2SampledDraft { tokens, cand_ids, q_probs }
     }
 
@@ -1089,6 +1101,8 @@ impl GlimmerDflash2Model {
         anchor_tok: u32,
         anchor_pos: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.target_output_mult = target.files.config.text_config.output_multiplier;
+        self.target_softcap = target.files.config.text_config.final_logit_softcapping;
         self.fill_draft_token_ids(anchor_tok);
         let disp = KernelDispatcher::new(&self.ctx);
         disp.run_sync(|enc| {
@@ -1112,6 +1126,8 @@ impl GlimmerDflash2Model {
                 self.scratch.max_inject
             );
         }
+        self.target_output_mult = target.files.config.text_config.output_multiplier;
+        self.target_softcap = target.files.config.text_config.final_logit_softcapping;
         let next_ctx_len = if inject_num_tokens > 0 {
             inject_start_pos + inject_num_tokens
         } else {
@@ -1138,6 +1154,8 @@ impl GlimmerDflash2Model {
         temperature: f32,
         rng: &mut u64,
     ) -> Result<Dflash2SampledDraft> {
+        self.target_output_mult = target.files.config.text_config.output_multiplier;
+        self.target_softcap = target.files.config.text_config.final_logit_softcapping;
         self.fill_draft_token_ids(anchor_tok);
         let disp = KernelDispatcher::new(&self.ctx);
         disp.run_sync(|enc| {
@@ -1163,6 +1181,8 @@ impl GlimmerDflash2Model {
                 self.scratch.max_inject
             );
         }
+        self.target_output_mult = target.files.config.text_config.output_multiplier;
+        self.target_softcap = target.files.config.text_config.final_logit_softcapping;
         let next_ctx_len = if inject_num_tokens > 0 {
             inject_start_pos + inject_num_tokens
         } else {

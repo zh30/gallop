@@ -332,6 +332,9 @@ fn main() -> Result<()> {
             run_dflash_mode("CODE   ADAPT(8/16) ",  0, &code_ids, &[], 128, true,  &mut model, &mut dflash)?;
 
             // Sampled T=0.6 zero-copy GPU rejection sampling (Pi Agent default!)
+            let zh_prompt = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.<|eot|><|start|>user<|message|>请详细分析在 Apple M2 Max 芯片上优化 30B 稠密 INT4 模型推理速度的瓶颈，并给出可落地的工程方案。<|eot|><|start|>assistant";
+            let zh_ids: Vec<u32> = tok.encode(zh_prompt, false).unwrap().get_ids().to_vec();
+
             let run_dflash_sampled = |label: &str, p_ids: &[u32], max_toks: usize, model: &mut GlimmerMetalModel, dflash: &mut gallop_engine::GlimmerDflash2Model| -> Result<()> {
                 let temp = 0.6f32;
                 let mut rng = 0xCAFE_BABE_1234_5678u64;
@@ -346,6 +349,8 @@ fn main() -> Result<()> {
                 let mut total_draft = 0usize;
                 let mut draft_ms = 0.0f64;
                 let mut verify_ms = 0.0f64;
+                let mut n_b8 = 0usize;
+                let mut n_b16 = 0usize;
                 let mut pending_inject: Option<(usize, usize)> = None;
                 let mut ema_t8 = (v8_ms as f32) + 33.0;
                 let mut ema_t16 = (v16_ms as f32) + 33.0;
@@ -360,6 +365,7 @@ fn main() -> Result<()> {
                         sd.cand_ids[i].iter().zip(sd.q_probs[i].iter()).find(|&(&cid, _)| cid == tok).map(|(_, &qp)| qp).unwrap_or(0.0)
                     }).collect();
                     let vlen = gallop_engine::glimmer_dflash2::choose_dflash2_verify_len(&slot_q, ema_t8, ema_t16).min(sd.tokens.len());
+                    if vlen <= 7 { n_b8 += 1; } else { n_b16 += 1; }
                     let mut verify_in = Vec::with_capacity(1 + vlen);
                     verify_in.push(next_tok);
                     verify_in.extend_from_slice(&sd.tokens[..vlen]);
@@ -386,17 +392,20 @@ fn main() -> Result<()> {
                 let n = out_toks.len().saturating_sub(1).max(1);
                 let tps = n as f64 / dt;
                 println!(
-                    "[DFLASH-2 {label}] {tps:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms",
+                    "[DFLASH-2 {label}] {tps:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} (B8={n_b8}/B16={n_b16}) | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms | u={:.2} d={:.2}",
                     tps / dec_tps.max(0.01),
                     total_acc as f64 / total_steps.max(1) as f64,
                     100.0 * total_acc as f64 / total_draft.max(1) as f64,
                     draft_ms / total_steps.max(1) as f64,
                     verify_ms / total_steps.max(1) as f64,
+                    dflash.last_unary_abs_max,
+                    dflash.last_dot_abs_max,
                 );
                 Ok(())
             };
-            run_dflash_sampled("REASON SAMP T=0.6  ", &prompt_ids, args.max_tokens, &mut model, &mut dflash)?;
-            run_dflash_sampled("CODE   SAMP T=0.6  ", &code_ids, 128, &mut model, &mut dflash)?;
+            run_dflash_sampled("EN REASON SAMP T=0.6", &prompt_ids, args.max_tokens, &mut model, &mut dflash)?;
+            run_dflash_sampled("ZH REASON SAMP T=0.6", &zh_ids, args.max_tokens, &mut model, &mut dflash)?;
+            run_dflash_sampled("CODE      SAMP T=0.6", &code_ids, 128, &mut model, &mut dflash)?;
 
             if args.long_ctx > 0 {
                 let mut lc_prompt = Vec::with_capacity(args.long_ctx);
@@ -408,7 +417,7 @@ fn main() -> Result<()> {
                 model.reset_cache();
                 dflash.reset();
                 let tl = Instant::now();
-                let _ = model.forward_prefill_with_dflash2(&lc_prompt, &mut dflash)?;
+                let lc_logits = model.forward_prefill_with_dflash2(&lc_prompt, &mut dflash)?;
                 let lc_ms = tl.elapsed().as_secs_f64() * 1000.0;
                 println!(
                     "[LONG-CTX PREFILL {}] {:.1} ms ({:.1} tok/s)",
@@ -431,6 +440,86 @@ fn main() -> Result<()> {
                     "[LONG-CTX @ {}] VERIFY B=8: {lv8:.2} ms | VERIFY B=16: {lv16:.2} ms | DFLASH draft: {ld:.2} ms",
                     args.long_ctx
                 );
+
+                // 32-token DFlash-2 acceptance check at long_ctx (T=0.0 & T=0.6) to rule out ring_mask/split-K bugs!
+                let (lc_tok0, _) = argmax(&lc_logits);
+                let run_lc_dflash = |label: &str, temp: f32, model: &mut GlimmerMetalModel, dflash: &mut gallop_engine::GlimmerDflash2Model| -> Result<()> {
+                    model.truncate_cache(args.long_ctx);
+                    dflash.truncate(args.long_ctx);
+                    let mut out_toks = vec![lc_tok0];
+                    let mut next_tok = lc_tok0;
+                    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+                    let mut steps = 0usize;
+                    let mut acc_tot = 0usize;
+                    let mut draft_tot = 0usize;
+                    let mut d_ms = 0.0f64;
+                    let mut v_ms = 0.0f64;
+                    let mut pend: Option<(usize, usize)> = None;
+                    let mut ema8 = (lv8 as f32) + (ld as f32);
+                    let mut ema16 = (lv16 as f32) + (ld as f32);
+                    let t0 = Instant::now();
+                    while out_toks.len() < 32 {
+                        let sp = model.seq_pos();
+                        let (ip, in_n) = pend.take().unwrap_or((sp, 0));
+                        let td = Instant::now();
+                        if temp <= 1e-5 {
+                            let (all_d, probs) = dflash.inject_and_draft_greedy_with_conf(model, ip, in_n, next_tok, sp)?;
+                            d_ms += td.elapsed().as_secs_f64() * 1000.0;
+                            let vlen = gallop_engine::glimmer_dflash2::choose_dflash2_verify_len(&probs, ema8, ema16).min(all_d.len());
+                            let mut vin = Vec::with_capacity(1 + vlen);
+                            vin.push(next_tok);
+                            vin.extend_from_slice(&all_d[..vlen]);
+                            let tv = Instant::now();
+                            let tgt = model.forward_batch_verify_greedy(&vin, true)?;
+                            v_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                            let mut acc = 0usize;
+                            while acc < vlen && tgt[acc] == all_d[acc] { acc += 1; }
+                            let bonus = tgt[acc];
+                            let cyc = (td.elapsed() + tv.elapsed()).as_secs_f32() * 1000.0;
+                            if vlen <= 7 { ema8 = ema8 * 0.8 + cyc * 0.2; } else { ema16 = ema16 * 0.8 + cyc * 0.2; }
+                            model.truncate_cache(sp + acc + 1);
+                            pend = Some((sp, acc + 1));
+                            steps += 1; draft_tot += vlen; acc_tot += acc;
+                            for &d in &all_d[..acc] { if out_toks.len() < 32 { out_toks.push(d); } }
+                            if out_toks.len() < 32 { out_toks.push(bonus); }
+                            next_tok = bonus;
+                        } else {
+                            let sd = dflash.inject_and_draft_sampled(model, ip, in_n, next_tok, sp, temp, &mut rng)?;
+                            d_ms += td.elapsed().as_secs_f64() * 1000.0;
+                            let sq: Vec<f32> = sd.tokens.iter().enumerate().map(|(i, &tk)| {
+                                sd.cand_ids[i].iter().zip(sd.q_probs[i].iter()).find(|&(&cid, _)| cid == tk).map(|(_, &qp)| qp).unwrap_or(0.0)
+                            }).collect();
+                            let vlen = gallop_engine::glimmer_dflash2::choose_dflash2_verify_len(&sq, ema8, ema16).min(sd.tokens.len());
+                            let mut vin = Vec::with_capacity(1 + vlen);
+                            vin.push(next_tok);
+                            vin.extend_from_slice(&sd.tokens[..vlen]);
+                            let tv = Instant::now();
+                            let (acc, bonus) = model.forward_batch_verify_sampled_gpu(&vin, true, temp, &sd.cand_ids[..vlen], &sd.q_probs[..vlen], &mut rng)?;
+                            v_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                            let cyc = (td.elapsed() + tv.elapsed()).as_secs_f32() * 1000.0;
+                            if vlen <= 7 { ema8 = ema8 * 0.8 + cyc * 0.2; } else { ema16 = ema16 * 0.8 + cyc * 0.2; }
+                            model.truncate_cache(sp + acc + 1);
+                            pend = Some((sp, acc + 1));
+                            steps += 1; draft_tot += vlen; acc_tot += acc;
+                            for &d in &sd.tokens[..acc] { if out_toks.len() < 32 { out_toks.push(d); } }
+                            if out_toks.len() < 32 { out_toks.push(bonus); }
+                            next_tok = bonus;
+                        }
+                    }
+                    let n = out_toks.len().saturating_sub(1).max(1);
+                    let tps = n as f64 / t0.elapsed().as_secs_f64();
+                    println!(
+                        "[LONG-CTX DFLASH-2 @ {} {label}] {tps:.2} tok/s | steps={steps} | mean_acc={:.2} ({:.1}%) | draft={:.1}ms verify={:.1}ms",
+                        args.long_ctx,
+                        acc_tot as f64 / steps.max(1) as f64,
+                        100.0 * acc_tot as f64 / draft_tot.max(1) as f64,
+                        d_ms / steps.max(1) as f64,
+                        v_ms / steps.max(1) as f64,
+                    );
+                    Ok(())
+                };
+                run_lc_dflash("T=0.0", 0.0, &mut model, &mut dflash)?;
+                run_lc_dflash("T=0.6", 0.6, &mut model, &mut dflash)?;
             }
         }
         let _ = (logits_df, out_mult, softcap);

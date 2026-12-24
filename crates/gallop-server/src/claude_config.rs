@@ -74,14 +74,18 @@ pub fn sync_claude_code_settings_at(
     // Anthropic SDK automatically appends `/v1/messages`, so ANTHROPIC_BASE_URL must NOT include `/v1`!
     let base_url = format!("http://{}:{}", cfg.bind_host, cfg.bind_port);
 
-    let root_obj = root.as_object_mut().unwrap();
+    let Some(root_obj) = root.as_object_mut() else {
+        anyhow::bail!("claude settings root is not a JSON object");
+    };
     let env_val = root_obj
         .entry("env".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     if !env_val.is_object() {
         *env_val = Value::Object(Map::new());
     }
-    let env_obj = env_val.as_object_mut().unwrap();
+    let Some(env_obj) = env_val.as_object_mut() else {
+        anyhow::bail!("claude settings env field is not a JSON object");
+    };
 
     // Remove conflicting cloud-proxy headers/plugins that interfere with loopback Gallop
     env_obj.remove("ANTHROPIC_CUSTOM_HEADERS");

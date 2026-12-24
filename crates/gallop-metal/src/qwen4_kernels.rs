@@ -1879,6 +1879,82 @@ pub fn encode_qwen4_copy_f32(
     }
 }
 
+/// Encode embedding lookup directly from a GPU-resident token ID buffer (`argmax_out[0]`),
+/// eliminating CPU readback between chained decode command buffers (P0-3).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_embed_hc_from_gpu_tok(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    gpu_tok_buf: BufSlice<'_>,
+    w: MlxAffineWeight<'_>,
+    out_hyper: BufSlice<'_>,
+    hidden_size: u32,
+    hc_count: u32,
+    vocab_size: u32,
+) {
+    let pso = ctx.pipeline("qwen4_embed_mlx_affine_hc_from_gpu_tok");
+    // SAFETY: buffers remain live for command buffer execution; scalar args are stack values.
+    unsafe {
+        enc.setComputePipelineState(pso);
+        bind_slice(enc, gpu_tok_buf, 0);
+        bind_slice(enc, w.weight, 1);
+        bind_slice(enc, w.scales, 2);
+        bind_slice(enc, w.biases, 3);
+        bind_slice(enc, out_hyper, 4);
+        set_u32(enc, hidden_size, 5);
+        set_u32(enc, hc_count, 6);
+        set_u32(enc, w.bits, 7);
+        set_u32(enc, w.group_size, 8);
+        set_u32(enc, vocab_size, 9);
+        let gx = (hidden_size as usize).div_ceil(256);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(gx, 1, 1), sz(256, 1, 1));
+    }
+}
+
+/// Encode 2-pass GPU softmax temperature sampling, writing `[token_id, prob_bits, has_nan, 0]`
+/// into `out_u32` (16 bytes instead of CPU scanning 248K floats!) (P0-3 #3 & P2-1).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qwen4_sample_logits_f32(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    logits: BufSlice<'_>,
+    part_max: BufSlice<'_>,
+    part_sum: BufSlice<'_>,
+    part_nan: BufSlice<'_>,
+    out_u32: BufSlice<'_>,
+    vocab_size: u32,
+    temperature: f32,
+    uniform_u: f32,
+) {
+    let inv_temp = 1.0f32 / temperature.max(1e-6);
+    let p1 = ctx.pipeline("qwen4_sample_logits_pass1_f32");
+    let p2 = ctx.pipeline("qwen4_sample_logits_pass2_f32");
+    // SAFETY: buffers remain live for command buffer execution; scalar args are stack values.
+    unsafe {
+        enc.setComputePipelineState(p1);
+        bind_slice(enc, logits, 0);
+        bind_slice(enc, part_max, 1);
+        bind_slice(enc, part_sum, 2);
+        bind_slice(enc, part_nan, 3);
+        set_u32(enc, vocab_size, 4);
+        set_f32(enc, inv_temp, 5);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(256, 1, 1), sz(256, 1, 1));
+
+        enc.memoryBarrierWithScope(objc2_metal::MTLBarrierScope::Buffers);
+
+        enc.setComputePipelineState(p2);
+        bind_slice(enc, logits, 0);
+        bind_slice(enc, part_max, 1);
+        bind_slice(enc, part_sum, 2);
+        bind_slice(enc, part_nan, 3);
+        bind_slice(enc, out_u32, 4);
+        set_u32(enc, vocab_size, 5);
+        set_f32(enc, inv_temp, 6);
+        set_f32(enc, uniform_u, 7);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(sz(1, 1, 1), sz(256, 1, 1));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qwen4_switch_and_shared_gate_up_silu_q4(
     ctx: &MetalContext,
@@ -3815,5 +3891,58 @@ mod tests {
             }
         }
         assert!(max_err < 1e-6, "MTP embed broadcast max_err={max_err}");
+    }
+
+    #[test]
+    fn test_qwen4_gpu_sample_and_embed_from_gpu_tok_parity() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let vocab = 1024u32;
+        let mut logits_host = vec![-20.0f32; vocab as usize];
+        logits_host[17] = 5.0;
+        logits_host[513] = 5.0;
+        let logits_buf = ctx.alloc_from_slice(&logits_host).unwrap();
+        let part_max = ctx.alloc_buffer(256 * 4).unwrap();
+        let part_sum = ctx.alloc_buffer(256 * 4).unwrap();
+        let part_nan = ctx.alloc_buffer(256 * 4).unwrap();
+        let out_u32 = ctx.alloc_buffer(16).unwrap();
+
+        run_once(&ctx, |enc| {
+            encode_qwen4_sample_logits_f32(
+                &ctx,
+                enc,
+                BufSlice::whole(&logits_buf),
+                BufSlice::whole(&part_max),
+                BufSlice::whole(&part_sum),
+                BufSlice::whole(&part_nan),
+                BufSlice::whole(&out_u32),
+                vocab,
+                1.0,
+                0.25,
+            );
+        });
+        let res = out_u32.as_slice::<u32>();
+        assert_eq!(res[0], 17, "u=0.25 should pick first equal-peak token 17");
+        assert!((f32::from_bits(res[1]) - 0.5).abs() < 0.05);
+        assert_eq!(res[2], 0, "unexpected NaN flag");
+
+        run_once(&ctx, |enc| {
+            encode_qwen4_sample_logits_f32(
+                &ctx,
+                enc,
+                BufSlice::whole(&logits_buf),
+                BufSlice::whole(&part_max),
+                BufSlice::whole(&part_sum),
+                BufSlice::whole(&part_nan),
+                BufSlice::whole(&out_u32),
+                vocab,
+                1.0,
+                0.75,
+            );
+        });
+        let res2 = out_u32.as_slice::<u32>();
+        assert_eq!(res2[0], 513, "u=0.75 should pick second equal-peak token 513");
+        assert_eq!(res2[2], 0);
     }
 }

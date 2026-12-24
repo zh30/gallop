@@ -134,10 +134,9 @@ pub fn verify_speculative_block_exact(
     temperature: f32,
     rng: &mut impl Rng,
 ) -> VerifyOutcome {
-    if temperature <= 1e-6 || draft_logits_per_pos.is_none() {
+    let Some(d_logits) = draft_logits_per_pos else {
         return verify_speculative_block(proposal, target_logits_per_pos, temperature, rng);
-    }
-    let d_logits = draft_logits_per_pos.unwrap();
+    };
     let k = proposal.draft_tokens.len();
     let mut committed = Vec::with_capacity(k + 1);
     let mut accepted = 0usize;
@@ -367,6 +366,50 @@ pub fn propose_suffix_draft_adaptive(
     None
 }
 
+/// Multi-length Longest-Match-First Suffix N-gram Drafter with configurable minimum N-gram precision.
+/// Searches backward over up to 32,768 recent tokens in `history` (which MUST exclude `anchor`).
+pub fn propose_suffix_draft_min_ngram(
+    history: &[u32],
+    anchor: u32,
+    min_ngram: usize,
+    max_draft: usize,
+) -> Option<DraftProposal> {
+    let min_ng = min_ngram.clamp(3, 6);
+    if max_draft == 0 || history.len() < min_ng {
+        return None;
+    }
+    let n = history.len();
+    for &ngram in &[6usize, 5usize, 4usize, 3usize] {
+        if ngram < min_ng || n < ngram {
+            continue;
+        }
+        let hist_need = ngram - 1;
+        let pat_prefix = &history[n - hist_need..n];
+        let end = n.saturating_sub(ngram);
+        let start = end.saturating_sub(32_768);
+        for pos in (start..end).rev() {
+            if history[pos + hist_need] == anchor
+                && &history[pos..pos + hist_need] == pat_prefix
+            {
+                let cap = if ngram >= 4 {
+                    max_draft
+                } else {
+                    max_draft.min(5)
+                };
+                let avail = (n - (pos + ngram)).min(cap);
+                let min_useful = if ngram >= 4 { 2 } else { 3 };
+                if avail >= min_useful {
+                    return Some(DraftProposal {
+                        draft_tokens: history[pos + ngram..pos + ngram + avail].to_vec(),
+                        draft_probs: vec![1.0f32; avail],
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -462,6 +505,119 @@ impl DsparkTracker {
     }
 }
 
+/// Branching parent-indexed draft tree for EAGLE-2/3-style speculative verification (P1-3).
+/// Root node `0` is the anchor token already confirmed from the previous step.
+/// Every node `i > 0` points to its `parent[i] < i`, forming a DAG tree of up to 8 nodes.
+#[derive(Debug, Clone)]
+pub struct DraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<Option<usize>>,
+    pub draft_probs: Vec<f32>,
+}
+
+impl DraftTree {
+    /// Construct a tree from a primary linear chain plus optional secondary branch drafts off root.
+    pub fn from_primary_and_branches(
+        anchor: u32,
+        primary: &[u32],
+        secondary_branches: &[(usize, u32, f32)],
+        max_nodes: usize,
+    ) -> Self {
+        let cap = max_nodes.max(1);
+        let mut tokens = Vec::with_capacity(cap);
+        let mut parents = Vec::with_capacity(cap);
+        let mut draft_probs = Vec::with_capacity(cap);
+
+        tokens.push(anchor);
+        parents.push(None);
+        draft_probs.push(1.0);
+
+        let mut prev = 0usize;
+        for &tok in primary {
+            if tokens.len() >= cap {
+                break;
+            }
+            let idx = tokens.len();
+            tokens.push(tok);
+            parents.push(Some(prev));
+            draft_probs.push(1.0);
+            prev = idx;
+        }
+        for &(parent_idx, tok, prob) in secondary_branches {
+            if tokens.len() >= cap || parent_idx >= tokens.len() {
+                break;
+            }
+            tokens.push(tok);
+            parents.push(Some(parent_idx));
+            draft_probs.push(prob);
+        }
+        Self {
+            tokens,
+            parents,
+            draft_probs,
+        }
+    }
+
+    /// Build a causal ancestor attention mask matrix (`mask[i] & (1 << j) != 0` iff `j` is an ancestor of `i` or `j == i`).
+    pub fn ancestor_masks(&self) -> Vec<u32> {
+        let n = self.tokens.len();
+        let mut masks = vec![0u32; n];
+        for i in 0..n {
+            let mut m = 1u32 << i;
+            let mut cur = self.parents[i];
+            while let Some(p) = cur {
+                m |= 1u32 << p;
+                cur = self.parents[p];
+            }
+            masks[i] = m;
+        }
+        masks
+    }
+
+    /// Collect all children of `parent_idx`.
+    pub fn children_of(&self, parent_idx: usize) -> Vec<usize> {
+        self.parents
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &p)| if p == Some(parent_idx) { Some(idx) } else { None })
+            .collect()
+    }
+}
+
+/// Lossless greedy tree verification over `DraftTree` given target `argmax[0..n_nodes]`.
+/// Walks the longest exact matching path starting at root `0` and appends the target's bonus/corrected token.
+/// Returns `(committed_node_indices, committed_tokens, accepted_draft_count)`.
+pub fn verify_speculative_tree_greedy(
+    tree: &DraftTree,
+    target_argmax: &[u32],
+) -> (Vec<usize>, Vec<u32>, usize) {
+    debug_assert_eq!(tree.tokens.len(), target_argmax.len());
+    let mut path_nodes = vec![0usize];
+    let mut committed_tokens = Vec::new();
+    let mut cur = 0usize;
+
+    loop {
+        let pred = target_argmax[cur];
+        let mut matched_child = None;
+        for child in tree.children_of(cur) {
+            if tree.tokens[child] == pred {
+                matched_child = Some(child);
+                break;
+            }
+        }
+        if let Some(child) = matched_child {
+            committed_tokens.push(pred);
+            path_nodes.push(child);
+            cur = child;
+        } else {
+            committed_tokens.push(pred);
+            break;
+        }
+    }
+    let accepted = path_nodes.len().saturating_sub(1);
+    (path_nodes, committed_tokens, accepted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +638,47 @@ mod tests {
         let out = verify_speculative_block(&proposal, &[&l0, &l1, &l2, &l3], 0.0, &mut rng);
         assert_eq!(out.accepted_draft_count, 2);
         assert_eq!(out.committed_tokens, vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn test_draft_tree_ancestor_masks_and_greedy_branch_accept() {
+        // Tree:
+        //   0 (anchor=10) -> 1 (20) -> 2 (30)
+        //                 -> 3 (99) -> 4 (88)
+        let tree = DraftTree::from_primary_and_branches(
+            10,
+            &[20, 30],
+            &[(0, 99, 0.3), (3, 88, 0.25)],
+            8,
+        );
+        let masks = tree.ancestor_masks();
+        assert_eq!(masks[0], 0b00001);
+        assert_eq!(masks[1], 0b00011);
+        assert_eq!(masks[2], 0b00111);
+        assert_eq!(masks[3], 0b01001);
+        assert_eq!(masks[4], 0b11001);
+
+        // Target prefers secondary branch 0 -> 3 (99) -> 4 (88) -> bonus 77!
+        let target_argmax = [99, 0, 0, 88, 77];
+        let (path, committed, acc) = verify_speculative_tree_greedy(&tree, &target_argmax);
+        assert_eq!(path, vec![0, 3, 4]);
+        assert_eq!(committed, vec![99, 88, 77]);
+        assert_eq!(acc, 2);
+    }
+
+    #[test]
+    fn test_propose_suffix_draft_min_ngram_precision_and_cap() {
+        // Construct history containing a 5-gram [10, 11, 12, 13, 14] followed by [20, 21, 22, 23, 24]
+        // and ending with [10, 11, 12, 13] (anchor = 14)
+        let mut hist = vec![1u32, 2, 3, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 99, 100];
+        hist.extend_from_slice(&[10, 11, 12, 13]);
+        // min_ngram=5 matches [10, 11, 12, 13] + anchor 14 and caps at max_draft=3
+        let p5 = propose_suffix_draft_min_ngram(&hist, 14, 5, 3).expect("5-gram match");
+        assert_eq!(p5.draft_tokens, vec![20, 21, 22]);
+        assert_eq!(p5.draft_probs, vec![1.0, 1.0, 1.0]);
+        // min_ngram=6 does NOT match a 5-gram
+        assert!(propose_suffix_draft_min_ngram(&hist, 14, 6, 3).is_none());
+        // Anchor mismatch returns None
+        assert!(propose_suffix_draft_min_ngram(&hist, 999, 4, 7).is_none());
     }
 }

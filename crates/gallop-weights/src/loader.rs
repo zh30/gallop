@@ -54,7 +54,9 @@ impl MappedSafetensors {
         if mmap.len() < 8 {
             return Err(WeightsError::SafeTensors("file too short for safetensors header".into()));
         }
-        let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+    let mut len_bytes = [0u8; 8];
+    len_bytes.copy_from_slice(&mmap[0..8]);
+    let hdr_len = u64::from_le_bytes(len_bytes) as usize;
         let data_start = 8 + hdr_len;
 
         let st = SafeTensors::deserialize(&mmap)
@@ -107,6 +109,20 @@ impl MappedSafetensors {
 
     pub fn has_tensor(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
+    }
+
+    /// Issue advisory `madvise` over a byte span inside this mapped safetensors file (P1-5).
+    #[cfg(unix)]
+    pub fn advise_range(&self, file_offset: usize, byte_len: usize, advice: i32) {
+        let end = file_offset.saturating_add(byte_len);
+        if byte_len == 0 || end > self.mmap.len() {
+            return;
+        }
+        // SAFETY: `[as_ptr() + file_offset, + byte_len)` is strictly inside the valid `Mmap`.
+        unsafe {
+            let ptr = self.mmap.as_ptr().add(file_offset) as *mut libc::c_void;
+            let _ = libc::madvise(ptr, byte_len, advice);
+        }
     }
 }
 

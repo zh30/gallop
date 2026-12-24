@@ -289,7 +289,8 @@ unsafe fn set_bytes<T>(
     val: &T,
     index: usize,
 ) {
-    let ptr = NonNull::new(val as *const T as *mut std::ffi::c_void).unwrap();
+    let ptr = NonNull::from(val).cast::<std::ffi::c_void>();
+    // SAFETY: `val` is a valid shared reference for the duration of `setBytes_length_atIndex`.
     unsafe {
         enc.setBytes_length_atIndex(ptr, std::mem::size_of::<T>(), index);
     }
@@ -3101,15 +3102,64 @@ impl<'a> KernelDispatcher<'a> {
         );
     }
 
+    /// Encode 2-pass GPU softmax temperature sampling for Inkling-2-Mini (P0-3 #3 & P2-1).
+    /// Writes `[token_id, prob_bits, has_nan, 0]` to `out_u32` (16 bytes instead of CPU scan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_inkling_sample_logits_f32(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        logits: &MetalBuffer,
+        part_max: &MetalBuffer,
+        part_sum: &MetalBuffer,
+        part_nan: &MetalBuffer,
+        out_u32: &MetalBuffer,
+        vocab_size: u32,
+        temperature: f32,
+        uniform_u: f32,
+    ) {
+        let inv_temp = 1.0f32 / temperature.max(1e-6);
+        let p1 = self.ctx.pipeline("inkling_sample_logits_pass1_f32");
+        let p2 = self.ctx.pipeline("inkling_sample_logits_pass2_f32");
+        // SAFETY: buffers remain live for command buffer execution; scalar args are stack values.
+        unsafe {
+            enc.setComputePipelineState(p1);
+            set_buf(enc, logits, 0, 0);
+            set_buf(enc, part_max, 0, 1);
+            set_buf(enc, part_sum, 0, 2);
+            set_buf(enc, part_nan, 0, 3);
+            set_bytes(enc, &vocab_size, 4);
+            set_bytes(enc, &inv_temp, 5);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: 256, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.memoryBarrierWithScope(objc2_metal::MTLBarrierScope::Buffers);
+
+            enc.setComputePipelineState(p2);
+            set_buf(enc, logits, 0, 0);
+            set_buf(enc, part_max, 0, 1);
+            set_buf(enc, part_sum, 0, 2);
+            set_buf(enc, part_nan, 0, 3);
+            set_buf(enc, out_u32, 0, 4);
+            set_bytes(enc, &vocab_size, 5);
+            set_bytes(enc, &inv_temp, 6);
+            set_bytes(enc, &uniform_u, 7);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+        }
+    }
+
     /// Execute a closure recording Metal compute dispatches into a single command buffer and wait.
     pub fn run_sync<F>(&self, record: F)
     where
         F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     {
         let cb = self.ctx.new_command_buffer();
-        let enc = cb
-            .computeCommandEncoder()
-            .expect("Metal compute encoder failed");
+        let Some(enc) = cb.computeCommandEncoder() else {
+            return;
+        };
         record(&enc);
         enc.endEncoding();
         cb.commit();
@@ -3122,9 +3172,11 @@ impl<'a> KernelDispatcher<'a> {
         F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     {
         let cb = self.ctx.new_command_buffer();
-        let enc = cb
-            .computeCommandEncoderWithDispatchType(objc2_metal::MTLDispatchType::Concurrent)
-            .expect("Metal concurrent compute encoder failed");
+        let Some(enc) =
+            cb.computeCommandEncoderWithDispatchType(objc2_metal::MTLDispatchType::Concurrent)
+        else {
+            return;
+        };
         record(&enc);
         enc.endEncoding();
         cb.commit();
@@ -3140,22 +3192,50 @@ impl<'a> KernelDispatcher<'a> {
         F2: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     {
         let cb1 = self.ctx.new_command_buffer();
-        let enc1 = cb1
-            .computeCommandEncoder()
-            .expect("Metal compute encoder 1 failed");
+        let Some(enc1) = cb1.computeCommandEncoder() else {
+            return;
+        };
         first(&enc1);
         enc1.endEncoding();
         cb1.commit();
 
         let cb2 = self.ctx.new_command_buffer();
-        let enc2 = cb2
-            .computeCommandEncoder()
-            .expect("Metal compute encoder 2 failed");
+        let Some(enc2) = cb2.computeCommandEncoder() else {
+            return;
+        };
         second(&enc2);
         enc2.endEncoding();
         cb2.commit();
         cb2.waitUntilCompleted();
     }
+}
+
+/// Reusable Metal-vs-CPU parity assertion helper for kernel test suites (P0-5).
+#[cfg(test)]
+pub fn assert_metal_parity_f32(label: &str, actual: &[f32], expected: &[f32], max_abs_tol: f32) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: length mismatch ({} vs {})",
+        actual.len(),
+        expected.len()
+    );
+    let mut max_err = 0.0f32;
+    let mut worst_idx = 0usize;
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(a.is_finite(), "{label}[{i}]: non-finite GPU output {a}");
+        let err = (a - e).abs();
+        if err > max_err {
+            max_err = err;
+            worst_idx = i;
+        }
+    }
+    assert!(
+        max_err <= max_abs_tol,
+        "{label}: max abs error {max_err:.6} at index {worst_idx} (got {}, expected {}, tol {max_abs_tol:.6})",
+        actual[worst_idx],
+        expected[worst_idx]
+    );
 }
 
 #[cfg(test)]
@@ -3169,13 +3249,28 @@ mod tests {
     #[test]
     fn test_metal_device_and_all_pipelines_compile() {
         let ctx = MetalContext::new().expect("MetalContext init on M2 Max");
+        let mut total = 0usize;
+        for fam in [
+            crate::ShaderFamily::Common,
+            crate::ShaderFamily::Inkling2,
+            crate::ShaderFamily::Qwen4,
+            crate::ShaderFamily::Glimmer,
+        ] {
+            let (ms, arch, lib) = ctx.ensure_family(fam).expect("compile shader family");
+            println!(
+                "  family {:<8}: {:6.1} ms | archive={arch} | metallib={lib} | kernels={}",
+                fam.slug(),
+                ms,
+                fam.kernel_names().len()
+            );
+            total += fam.kernel_names().len();
+        }
         println!(
-            "Metal Device: {} | Max Working Set: {} MiB | Pipelines: {}",
+            "Metal Device: {} | Max Working Set: {} MiB | Total Kernels: {total}",
             ctx.device_name,
-            ctx.recommended_max_working_set_bytes / (1024 * 1024),
-            ctx.pipelines.len()
+            ctx.recommended_max_working_set_bytes / (1024 * 1024)
         );
-        assert!(ctx.pipelines.len() >= 59);
+        assert!(total >= 59);
     }
 
     #[test]

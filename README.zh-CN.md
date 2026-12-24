@@ -4,12 +4,12 @@
 
 # Gallop
 
-**纯 Rust + 手写 Metal 4 本地大模型推理引擎与原生 GPUI macOS 控制中心**
+**纯 Rust + 手写 MSL 3.2（含 Metal 4 前瞻路径）本地大模型推理引擎与原生 GPUI macOS 控制中心**
 
 专为 **Apple Silicon**（针对 **Mac Studio M2 Max 64 GB UMA** 带宽天花板深度调优）打造，开箱即用适配 **Claude Code** 与 **Pi Agent**。
 
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust)](https://www.rust-lang.org/)
-[![Metal 4](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20(MSL%203.2)-111111?logo=apple)](https://developer.apple.com/metal/)
+[![MSL 3.2](https://img.shields.io/badge/Apple%20Silicon-MSL%203.2%20(Metal%204%20ready)-111111?logo=apple)](https://developer.apple.com/metal/)
 [![macOS](https://img.shields.io/badge/macOS-14%2B%20GPUI-0071e3?logo=apple)](https://www.gpui.rs/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
@@ -23,7 +23,7 @@
 
 **Gallop** 摒弃 Python 与 C++ FFI 开销，使用纯 Rust 与手写 Metal Shading Language (MSL) 内核在 Apple Silicon 统一内存上直接执行现代大模型，面向本地长上下文代码 Agent 工作流深度优化。
 
-- **100% 纯 Rust + 手写 Metal 4 内核（`objc2-metal`）**：运行时直接编译 MSL Shader（无需完整 Xcode 授权），在 M2 Max `400 GB/s` 统一内存上实测触及 **`305–308 GB/s`** 有效带宽。
+- **100% 纯 Rust + 手写 MSL 3.2 内核（`objc2-metal`）**：支持按需延迟编译与 `MTLBinaryArchive` 缓存（无需完整 Xcode 授权），并预留 Metal 4 Tensor API (`mpp::tensor_ops`) 编译路径；M2 Max 峰值算子实测触及 **`305–308 GB/s`** 有效带宽。
 - **原生双架构多模型引擎**：
   - **Qwen4-35B-A3B**（4-bit MLX / Uncensored 版本）：完整实现 40 层混合架构（**30 层 Gated DeltaNet + 10 层 QSA 稀疏注意力**）、**4 流 Hyper-Connections**、**256 专家 Top-8 MoE + 共享专家**，以及 **零显存 MMap PLE**（`10.7 GiB` 直接走 SSD/系统页缓存，GPU 仅占 `18.4 GiB`）。
   - **Inkling-2-Mini**：零拷贝原生 **NVFP4**（E2M1）与 **MXFP8**（E4M3FN）执行、精确 48 逻辑层循环核心（`AttnRes`）、SITU 激活及 GPU 常驻 **DSpark MTP**（`mtp.safetensors`）投机草稿模型。
@@ -50,7 +50,7 @@
 | **Qwen4-35B-A3B** (4-bit) | 代码编辑无损投机解码 | **`96.26 tok/s`** | `64/64` 比特级一致，`B=8` 上限 **`145.5 tok/s`** |
 | **Qwen4-35B-A3B** (4-bit) | 线上 `/v1/messages` 代码重构（`T=0.6`） | **`86.20 tok/s`** | 平均每步接受 `6.06 tok`（零额外显存） |
 | **Qwen4-35B-A3B** (4-bit) | Dense / 12K Sparse Prefill（`chunk=2048`） | **`1,110.8 / 1,062.1 tok/s`** | 每 2,048 token 仅 `1.84 s / 1.93 s` |
-| **Inkling-2-Mini** (NVFP4/MXFP8) | `B=1` 解码（`seq=64` / `seq=19K`） | **`44.0 / 40.8 tok/s`** | `22.7 / 24.5 ms/tok`，有效带宽 `241.8 GB/s` |
+| **Inkling-2-Mini** (NVFP4/MXFP8) | `B=1` 解码（`seq=64` / `seq=19K`） | **`44.0 / 40.8 tok/s`** | `22.7 / 24.5 ms/tok`，真实有效带宽 `143 / 165 GB/s`（`3.25 / 4.04 GB/tok`） |
 | **Inkling-2-Mini** (NVFP4/MXFP8) | Prefill（`512 tok`） | **`415.8 tok/s`** | `100%` 比特级 SWA+Conv 回滚验证通过 |
 
 ---
@@ -71,7 +71,7 @@ flowchart LR
         RT --> ENG["模型推理引擎<br/>Qwen4 · Inkling-2 · Glimmer 1.5 INT4"]
     end
 
-    ENG --> METAL["gallop-metal<br/>手写 Metal 4 (MSL 3.2)<br/>零拷贝统一内存权重与状态"]
+    ENG --> METAL["gallop-metal<br/>手写 MSL 3.2 (Metal 4 ready)<br/>零拷贝统一内存权重与状态"]
 ```
 
 ### 工作区结构
