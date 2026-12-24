@@ -849,6 +849,41 @@ impl Qwen4ModelFiles {
         (self.gpu_weights_bytes + self.ple_mmap_bytes) / (1024 * 1024)
     }
 
+    /// Issue `madvise(MADV_WILLNEED)` or `madvise(MADV_DONTNEED)` across all mmap shards holding
+    /// Qwen4's 10.7 GiB PLE N-gram table so OS page-cache lifecycle is explicitly managed (P1-5).
+    #[cfg(unix)]
+    pub fn advise_ple_pages(&self, willneed: bool) {
+        let advice = if willneed {
+            libc::MADV_WILLNEED
+        } else {
+            libc::MADV_DONTNEED
+        };
+        let mut touched = std::collections::HashSet::new();
+        for ple in &self.ple_tables {
+            let keys: Vec<&str> = match &ple.layout {
+                PleTableLayout::PerHead(locs) => {
+                    locs.iter().map(|l| l.weight_key.as_str()).collect()
+                }
+                PleTableLayout::Sharded { shards, .. } => {
+                    shards.iter().map(|l| l.weight_key.as_str()).collect()
+                }
+            };
+            for key in keys {
+                if let Some((shard_idx, span)) = self.index.get(key) {
+                    if let Some(shard) = self.shards.get(*shard_idx) {
+                        let key_id = (*shard_idx, span.file_offset);
+                        if touched.insert(key_id) {
+                            shard.advise_range(span.file_offset, span.byte_len, advice);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn advise_ple_pages(&self, _willneed: bool) {}
+
     /// Zero-copy SSD/page-cache PLE N-gram lookup for a sequence of `token_ids`.
     /// Updates `prev_tokens` (last `ngram_size - 1 = 2` tokens) in place, and writes
     /// `token_ids.len() * ple_embed_dim` FP32 values into `out_f32`.

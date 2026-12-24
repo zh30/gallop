@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Pure-Rust + hand-written Metal 4 local LLM engine & native GPUI macOS app for Qwen4-35B-A3B and Inkling-2-Mini on Apple Silicon"
+description = "Pure-Rust + hand-written MSL 3.2 (Metal 4 forward path) local LLM engine & native GPUI macOS app for Qwen4-35B-A3B, Inkling-2-Mini, and Muse Glimmer 1.5 on Apple Silicon"
 repository = "https://github.com/zh30/gallop"
 homepage = "https://github.com/zh30/gallop"
 readme = "README.md"
@@ -36,7 +36,7 @@ axum = { version = "0.8", features = ["macros"] }
 tokio-stream = "0.1"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSRange", "NSArray", "NSData"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSRange", "NSArray", "NSData", "NSURL"] }
 objc2-metal = { version = "0.3.2", features = [
     "MTLDevice",
     "MTLCommandQueue",
@@ -52,6 +52,13 @@ objc2-metal = { version = "0.3.2", features = [
     "MTLResidencySet",
     "MTLEvent",
     "MTLBlitCommandEncoder",
+    "MTLBinaryArchive",
+    "MTLComputePass",
+    "MTLCounters",
+    "MTLDataType",
+    "MTLFunctionConstantValues",
+    "MTLIndirectCommandBuffer",
+    "MTLIndirectCommandEncoder",
     "block2",
 ] }
 clap = { version = "4.5", features = ["derive"] }
@@ -63,4 +70,4 @@ libc = "0.2"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"

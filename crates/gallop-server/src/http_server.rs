@@ -4,8 +4,9 @@
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -59,7 +60,139 @@ pub fn build_router(runtime: Arc<GallopRuntime>) -> Router {
             post(anthropic_count_tokens_handler),
         )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn(security_guard_middleware))
+        .layer(middleware::from_fn(panic_guard_middleware))
         .with_state(state)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn origin_is_allowed(origin: &str, allowlist_env: &str) -> bool {
+    if allowlist_env.trim().is_empty() {
+        return false;
+    }
+    let o = origin.trim();
+    allowlist_env
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(o))
+}
+
+fn extract_provided_api_key(req: &Request) -> Option<&str> {
+    if let Some(auth) = req.headers().get(header::AUTHORIZATION) {
+        if let Ok(s) = auth.to_str() {
+            if let Some(token) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                return Some(token.trim());
+            }
+        }
+    }
+    req.headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+}
+
+/// Hardens loopback HTTP server against DNS rebinding, cross-origin browser requests,
+/// and optional API-key enforcement (`GALLOP_API_KEY`, `GALLOP_ALLOWED_ORIGINS`).
+async fn security_guard_middleware(req: Request, next: Next) -> Response {
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let host_str = host_val.to_str().unwrap_or("");
+        if !is_loopback_host(host_str) {
+            warn!(host = %host_str, "Rejected non-loopback Host header (DNS rebinding guard)");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": format!("Forbidden Host header '{host_str}': loopback only"),
+                        "type": "forbidden_host"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let origin_str = origin_val.to_str().unwrap_or("");
+        let allowlist = std::env::var("GALLOP_ALLOWED_ORIGINS").unwrap_or_default();
+        if !origin_is_allowed(origin_str, &allowlist) {
+            warn!(origin = %origin_str, "Rejected cross-origin request");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": format!("Forbidden Origin '{origin_str}'"),
+                        "type": "forbidden_origin"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let path = req.uri().path();
+    let requires_auth = path != "/health";
+    if requires_auth {
+        if let Ok(expected_key) = std::env::var("GALLOP_API_KEY") {
+            let expected = expected_key.trim();
+            if !expected.is_empty() {
+                let provided = extract_provided_api_key(&req).unwrap_or("");
+                if provided != expected {
+                    warn!(path = %path, "Rejected unauthorized request (invalid API key)");
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": {
+                                "message": "Invalid or missing API key",
+                                "type": "authentication_error"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+/// Catches synchronous panics inside request handling so `gallopd` never crashes
+/// and instead returns HTTP 500 JSON (requires `panic = "unwind"`).
+async fn panic_guard_middleware(req: Request, next: Next) -> Response {
+    let fut = next.run(req);
+    let task = tokio::spawn(fut);
+    match task.await {
+        Ok(resp) => resp,
+        Err(join_err) => {
+            warn!(error = %join_err, "Caught panic/abort in HTTP handler task");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "Internal server error (recovered from handler panic)",
+                        "type": "server_error"
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -151,6 +284,7 @@ async fn chat_completions_handler(
         messages = req.messages.len(),
         tools = req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
         reasoning_effort = ?req.reasoning_effort,
+        temperature = ?req.temperature,
         max_tokens = ?req.max_completion_tokens.or(req.max_tokens),
         "Incoming /v1/chat/completions"
     );
@@ -296,7 +430,9 @@ async fn chat_completions_handler(
                 }],
                 usage: None,
             };
-            let _ = tx.blocking_send(Ok(Event::default().data(serde_json::to_string(&first).unwrap())));
+            if let Ok(data) = serde_json::to_string(&first) {
+                let _ = tx.blocking_send(Ok(Event::default().data(data)));
+            }
 
             let tx_events = tx.clone();
             let tx_cancel = tx.clone();
@@ -343,9 +479,9 @@ async fn chat_completions_handler(
                         }],
                         usage: None,
                     };
-                    let _ = tx_events.blocking_send(Ok(
-                        Event::default().data(serde_json::to_string(&chunk).unwrap())
-                    ));
+                    if let Ok(data) = serde_json::to_string(&chunk) {
+                        let _ = tx_events.blocking_send(Ok(Event::default().data(data)));
+                    }
                 },
                 || tx_cancel.is_closed(),
             );
@@ -379,7 +515,9 @@ async fn chat_completions_handler(
                             }),
                         }),
                     };
-                    let _ = tx.blocking_send(Ok(Event::default().data(serde_json::to_string(&final_chunk).unwrap())));
+                    if let Ok(data) = serde_json::to_string(&final_chunk) {
+                        let _ = tx.blocking_send(Ok(Event::default().data(data)));
+                    }
                 }
                 Err(e) => {
                     warn!(id = %completion_id, error = %format!("{e:#}"), "Streaming /v1/chat/completions ended with error");
@@ -1094,5 +1232,35 @@ async fn anthropic_messages_handler(
                 format!("worker panic: {e}"),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_loopback_host() {
+        assert!(is_loopback_host("127.0.0.1:11435"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost:11435"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("[::1]:11435"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("evil.com"));
+        assert!(!is_loopback_host("evil.com:11435"));
+        assert!(!is_loopback_host("192.168.1.5:11435"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+    }
+
+    #[test]
+    fn test_origin_allowlist() {
+        assert!(!origin_is_allowed("https://evil.example", ""));
+        assert!(!origin_is_allowed("https://evil.example", "https://trusted.local"));
+        assert!(origin_is_allowed(
+            "https://trusted.local",
+            "https://other.local, https://trusted.local"
+        ));
+        assert!(origin_is_allowed("https://any.local", "*"));
     }
 }

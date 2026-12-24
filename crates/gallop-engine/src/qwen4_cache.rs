@@ -4,14 +4,18 @@
 //! Conv1d states + PLE conv state). At 14K context, a full snapshot is only ~400 MiB, restoring
 //! from NVMe SSD in <100 ms across `gallopd` restarts and `Inkling-2 <-> Qwen4` hot-swaps.
 
+use crate::prefix_cache::{
+    open_reader_nocache, read_u32_checked, write_atomic_nocache, PrefixCacheBackend,
+    PrefixCacheSummary, KERNEL_LAYOUT_VERSION,
+};
 use crate::qwen4_model::Qwen4FullPrefixSnapshot;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const Q4KV_MAGIC: &[u8; 8] = b"G4KV0001";
+const Q4KV_MAGIC: &[u8; 8] = b"G4KV0002";
 // 4 GiB L2 UMA pool (on 64 GB UMA) holds pinned Claude Code System+Tools + active 30K session
 // + subagent context simultaneously so background helper calls never evict the main coding thread!
 const DEFAULT_L2_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
@@ -274,6 +278,44 @@ impl Qwen4PrefixCache {
     }
 }
 
+impl PrefixCacheBackend for Qwen4PrefixCache {
+    fn model_fingerprint(&self) -> u64 {
+        self.model_fingerprint
+    }
+
+    fn set_model_fingerprint(&mut self, fp: u64) {
+        Qwen4PrefixCache::set_model_fingerprint(self, fp);
+    }
+
+    fn trim_l2_to_budget(&mut self, max_bytes: usize) {
+        while self.l2_bytes() > max_bytes && !self.l2.is_empty() {
+            if let Some((idx, _)) = self
+                .l2
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.pinned, e.last_access))
+            {
+                self.l2.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn purge_l2(&mut self) {
+        self.l2.clear();
+    }
+
+    fn summary(&self) -> PrefixCacheSummary {
+        PrefixCacheSummary {
+            l2_entries: self.l2.len(),
+            l2_bytes: self.l2_bytes(),
+            l3_entries: self.l3.len(),
+            l3_bytes: self.l3_bytes(),
+        }
+    }
+}
+
 pub fn compute_qwen4_model_fingerprint(model_dir: &Path, gpu_weights_mib: u64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in b"qwen4-35b-a3b-v1" {
@@ -319,53 +361,56 @@ fn write_q4kv_atomic(
     snap: &Qwen4FullPrefixSnapshot,
 ) -> std::io::Result<()> {
     let tmp = path.with_extension("q4kv.tmp");
-    let f = File::create(&tmp)?;
-    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
-    w.write_all(Q4KV_MAGIC)?;
-    write_u64(&mut w, model_fp)?;
-    write_u64(&mut w, snap.tokens.len() as u64)?;
-    w.write_all(bytemuck::cast_slice(&snap.tokens))?;
+    write_atomic_nocache(path, &tmp, |w| {
+        w.write_all(Q4KV_MAGIC)?;
+        w.write_all(&KERNEL_LAYOUT_VERSION.to_le_bytes())?;
+        write_u64(w, model_fp)?;
+        write_u64(w, snap.tokens.len() as u64)?;
+        w.write_all(bytemuck::cast_slice(&snap.tokens))?;
 
-    write_u64(&mut w, snap.num_full_layers as u64)?;
-    write_u64(&mut w, snap.num_linear_layers as u64)?;
-    write_u64(&mut w, snap.kv_row_bytes as u64)?;
-    write_u64(&mut w, snap.idx_raw_row_bytes as u64)?;
-    write_u64(&mut w, snap.idx_blk_row_bytes as u64)?;
-    write_u64(&mut w, snap.compress_ratio as u64)?;
-    write_u64(&mut w, snap.ple_prev_tokens[0] as u64)?;
-    write_u64(&mut w, snap.ple_prev_tokens[1] as u64)?;
+        write_u64(w, snap.num_full_layers as u64)?;
+        write_u64(w, snap.num_linear_layers as u64)?;
+        write_u64(w, snap.kv_row_bytes as u64)?;
+        write_u64(w, snap.idx_raw_row_bytes as u64)?;
+        write_u64(w, snap.idx_blk_row_bytes as u64)?;
+        write_u64(w, snap.compress_ratio as u64)?;
+        write_u64(w, snap.ple_prev_tokens[0] as u64)?;
+        write_u64(w, snap.ple_prev_tokens[1] as u64)?;
 
-    write_u64(&mut w, snap.kv_k.len() as u64)?;
-    w.write_all(&snap.kv_k)?;
-    write_u64(&mut w, snap.kv_v.len() as u64)?;
-    w.write_all(&snap.kv_v)?;
-    write_u64(&mut w, snap.idx_raw_k.len() as u64)?;
-    w.write_all(&snap.idx_raw_k)?;
-    write_u64(&mut w, snap.idx_block_k.len() as u64)?;
-    w.write_all(&snap.idx_block_k)?;
+        write_u64(w, snap.kv_k.len() as u64)?;
+        w.write_all(&snap.kv_k)?;
+        write_u64(w, snap.kv_v.len() as u64)?;
+        w.write_all(&snap.kv_v)?;
+        write_u64(w, snap.idx_raw_k.len() as u64)?;
+        w.write_all(&snap.idx_raw_k)?;
+        write_u64(w, snap.idx_block_k.len() as u64)?;
+        w.write_all(&snap.idx_block_k)?;
 
-    write_u64(&mut w, snap.deltanet_states.len() as u64)?;
-    w.write_all(bytemuck::cast_slice(&snap.deltanet_states))?;
-    write_u64(&mut w, snap.deltanet_conv_states.len() as u64)?;
-    w.write_all(bytemuck::cast_slice(&snap.deltanet_conv_states))?;
-    write_u64(&mut w, snap.ple_conv_state.len() as u64)?;
-    w.write_all(bytemuck::cast_slice(&snap.ple_conv_state))?;
-
-    w.flush()?;
-    drop(w);
-    fs::rename(&tmp, path)?;
-    Ok(())
+        write_u64(w, snap.deltanet_states.len() as u64)?;
+        w.write_all(bytemuck::cast_slice(&snap.deltanet_states))?;
+        write_u64(w, snap.deltanet_conv_states.len() as u64)?;
+        w.write_all(bytemuck::cast_slice(&snap.deltanet_conv_states))?;
+        write_u64(w, snap.ple_conv_state.len() as u64)?;
+        w.write_all(bytemuck::cast_slice(&snap.ple_conv_state))?;
+        Ok(())
+    })
 }
 
 fn read_q4kv_header_tokens(path: &Path, expected_fp: u64) -> std::io::Result<Vec<u32>> {
-    let f = File::open(path)?;
-    let mut r = BufReader::new(f);
+    let mut r = open_reader_nocache(path)?;
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != Q4KV_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad magic",
+        ));
+    }
+    let layout_ver = read_u32_checked(&mut r)?;
+    if layout_ver != KERNEL_LAYOUT_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "kernel layout version mismatch",
         ));
     }
     let fp = read_u64(&mut r)?;
@@ -382,14 +427,20 @@ fn read_q4kv_header_tokens(path: &Path, expected_fp: u64) -> std::io::Result<Vec
 }
 
 fn read_q4kv_full(path: &Path, expected_fp: u64) -> std::io::Result<Qwen4FullPrefixSnapshot> {
-    let f = File::open(path)?;
-    let mut r = BufReader::with_capacity(4 * 1024 * 1024, f);
+    let mut r = open_reader_nocache(path)?;
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != Q4KV_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad magic",
+        ));
+    }
+    let layout_ver = read_u32_checked(&mut r)?;
+    if layout_ver != KERNEL_LAYOUT_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "kernel layout version mismatch",
         ));
     }
     let fp = read_u64(&mut r)?;

@@ -20,7 +20,8 @@ use crate::qwen4_model::{
 };
 use crate::radix_cache::{compute_model_fingerprint_with_precision, TieredPrefixCache};
 use crate::speculator::{
-    propose_suffix_draft, propose_suffix_draft_adaptive, sample_temperature_fast,
+    propose_suffix_draft, propose_suffix_draft_adaptive, propose_suffix_draft_min_ngram,
+    sample_temperature_fast,
     sample_temperature_with_prob, verify_speculative_block, verify_speculative_block_exact,
     DraftProposal, DsparkTracker,
 };
@@ -38,7 +39,7 @@ use parking_lot::{Mutex, RwLock};
 use rand::SeedableRng;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
@@ -73,8 +74,8 @@ struct PreflightState {
 
 /// Active bytes read per B=1 decode step (Inkling-2-Mini ≈ 4.04 GB).
 const INKLING2_ACTIVE_BYTES_PER_DECODE: f64 = 4.04e9;
-/// Active bytes read per B=1 decode step for Qwen4-35B-A3B 4-bit (~3B active params × 0.56 B/param + LM head + DeltaNet/QSA state ≈ 2.25 GB).
-const QWEN4_ACTIVE_BYTES_PER_DECODE: f64 = 2.25e9;
+/// Active bytes read per B=1 decode step for Qwen4-35B-A3B 4-bit (verified via MTLCounterSampleBuffer ledger: 2,035.1 MB = 2.035 GB).
+const QWEN4_ACTIVE_BYTES_PER_DECODE: f64 = 2.035e9;
 /// Active bytes read per B=1 decode for Muse Glimmer 1.5 30B INT4 dense (~14.3 GB: 27.8B active text params * 0.5156 B).
 const GLIMMER_ACTIVE_BYTES_PER_DECODE: f64 = 1.43e10;
 
@@ -152,6 +153,12 @@ pub struct GallopRuntime {
     preflight: RwLock<PreflightState>,
     /// Number of requests currently executing or queued waiting for the GPU inference lock.
     queued_requests: AtomicUsize,
+    /// Dedicated single-owner GPU scheduler supporting cooperative chunked prefill / decode interleaving (P0-4).
+    scheduler: crate::scheduler::GpuScheduler,
+    /// Pending macOS memory-pressure flag set lock-free by GCD (`0=Normal, 1=Warn, 2=Critical`) (P1-5).
+    pressure_flag: Arc<AtomicU8>,
+    /// Keeps the GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` listener alive for runtime lifetime.
+    _pressure_monitor: crate::memory_guard::MemoryPressureMonitor,
 }
 
 struct RuntimeInner {
@@ -295,6 +302,20 @@ impl GallopRuntime {
         };
         let initial_snap = Self::build_snapshot(&hw, &initial_inner);
 
+        let pressure_flag = Arc::new(AtomicU8::new(0));
+        let pf_cb = Arc::clone(&pressure_flag);
+        let pressure_monitor = crate::memory_guard::MemoryPressureMonitor::start(move |level| {
+            let code = match level {
+                crate::memory_guard::MemoryPressureLevel::Normal => 0,
+                crate::memory_guard::MemoryPressureLevel::Warn => 1,
+                crate::memory_guard::MemoryPressureLevel::Critical => 2,
+            };
+            if code > 0 {
+                pf_cb.fetch_max(code, Ordering::AcqRel);
+                tracing::warn!(level = ?level, "macOS memory pressure event received; L2 cache trim scheduled");
+            }
+        });
+
         Ok(Self {
             metal,
             hw,
@@ -307,7 +328,37 @@ impl GallopRuntime {
                 default_effort: initial_effort,
             }),
             queued_requests: AtomicUsize::new(0),
+            scheduler: crate::scheduler::GpuScheduler::spawn("gallop-gpu-sched"),
+            pressure_flag,
+            _pressure_monitor: pressure_monitor,
         })
+    }
+
+    pub fn scheduler_pending_jobs(&self) -> usize {
+        self.scheduler.pending_jobs()
+    }
+
+    fn apply_pending_memory_pressure(&self, g: &mut RuntimeInner) {
+        use crate::prefix_cache::PrefixCacheBackend;
+        let level = self.pressure_flag.swap(0, Ordering::AcqRel);
+        if level == 0 {
+            return;
+        }
+        if level >= 2 {
+            tracing::warn!("CRITICAL memory pressure: purging L2 prefix caches and releasing PLE pages");
+            g.cache.purge_l2();
+            g.qwen4_cache.purge_l2();
+            g.glimmer_cache.purge_l2();
+            if let Some(q) = g.qwen4_model.as_ref() {
+                q.files.advise_ple_pages(false);
+            }
+        } else {
+            let half_l2 = (g.config.kv_memory_budget_mib as usize / 4).max(512) * 1024 * 1024;
+            tracing::info!(target_mib = half_l2 / (1024 * 1024), "WARN memory pressure: trimming L2 prefix caches");
+            g.cache.trim_l2_to_budget(half_l2);
+            g.qwen4_cache.trim_l2_to_budget(half_l2);
+            g.glimmer_cache.trim_l2_to_budget(half_l2);
+        }
     }
 
     fn build_snapshot(hw: &HardwareInfo, g: &RuntimeInner) -> TelemetrySnapshot {
@@ -576,6 +627,7 @@ impl GallopRuntime {
             }
             if let Some(q) = g.qwen4_model.as_mut() {
                 q.state_arena.zeroize_all();
+                q.files.advise_ple_pages(false);
             }
             if let Some(dm) = g.dspark_model.as_mut() {
                 dm.reset();
@@ -644,6 +696,17 @@ impl GallopRuntime {
                 );
                 let tok_end_message = tokenizer.token_to_id(TOK_END_MESSAGE);
                 let tok_msg_user = tokenizer.token_to_id(TOK_MSG_USER);
+                let avail_mem = crate::memory_guard::available_system_memory_bytes();
+                let req_bytes = files.weights_size_mib() * 1024 * 1024;
+                let budget_report = crate::memory_guard::check_model_memory_budget(
+                    "Inkling-2-Mini",
+                    req_bytes,
+                    self.metal.recommended_max_working_set_bytes,
+                    avail_mem,
+                )?;
+                if let Some(warn_msg) = &budget_report.warning {
+                    tracing::warn!("{warn_msg}");
+                }
                 let mut model = Inkling2MetalModel::load_with_precision(
                     self.metal.clone(),
                     files,
@@ -732,6 +795,18 @@ impl GallopRuntime {
                 let gpu_gib = gpu_weights_mib as f32 / 1024.0;
                 let ple_gib = files.ple_mmap_mib() as f32 / 1024.0;
                 let qwen4_fp = compute_qwen4_model_fingerprint(&model_dir, gpu_weights_mib);
+                let avail_mem = crate::memory_guard::available_system_memory_bytes();
+                let req_bytes = gpu_weights_mib * 1024 * 1024;
+                let budget_report = crate::memory_guard::check_model_memory_budget(
+                    "Qwen4-35B-A3B",
+                    req_bytes,
+                    self.metal.recommended_max_working_set_bytes,
+                    avail_mem,
+                )?;
+                if let Some(warn_msg) = &budget_report.warning {
+                    tracing::warn!("{warn_msg}");
+                }
+                files.advise_ple_pages(true);
                 let qwen4_model = Qwen4MetalModel::load(self.metal.clone(), files, max_ctx)?;
                 let actual_max_ctx = qwen4_model.state_arena.max_context_tokens;
                 let mtp_loaded = qwen4_model.has_mtp();
@@ -795,6 +870,17 @@ impl GallopRuntime {
                     &model_dir,
                     files.gpu_weights_mib() * 1024 * 1024,
                 );
+                let avail_mem = crate::memory_guard::available_system_memory_bytes();
+                let req_bytes = files.gpu_weights_mib() * 1024 * 1024;
+                let budget_report = crate::memory_guard::check_model_memory_budget(
+                    "Muse-Glimmer-1.5",
+                    req_bytes,
+                    self.metal.recommended_max_working_set_bytes,
+                    avail_mem,
+                )?;
+                if let Some(warn_msg) = &budget_report.warning {
+                    tracing::warn!("{warn_msg}");
+                }
                 let glimmer_model = GlimmerMetalModel::load(self.metal.clone(), files, max_ctx)?;
                 let actual_max_ctx = glimmer_model.kv.max_context_tokens;
                 let tok_arc = Arc::new(tokenizer.clone());
@@ -1051,8 +1137,8 @@ impl GallopRuntime {
     pub fn generate_chat_with_hooks<P, F, C>(
         &self,
         req: &ChatCompletionRequest,
-        mut on_prefill_done: P,
-        mut on_event: F,
+        on_prefill_done: P,
+        on_event: F,
         is_cancelled: C,
     ) -> Result<GenerationSummary>
     where
@@ -1073,16 +1159,79 @@ impl GallopRuntime {
         }
 
         let mut g = self.inner.lock();
+        self.apply_pending_memory_pressure(&mut g);
         // Prune ghost requests immediately if the HTTP client disconnected while waiting on the GPU lock!
         if is_cancelled() {
             anyhow::bail!("client disconnected while queued");
         }
-        if g.qwen4_model.is_some() {
-            return self.generate_chat_qwen4(&mut g, req, on_prefill_done, on_event, is_cancelled);
+        let _req_span = crate::observability::SignpostSpan::begin("generate_chat");
+        let req_started = Instant::now();
+        let res = if g.qwen4_model.is_some() {
+            self.generate_chat_qwen4(&mut g, req, on_prefill_done, on_event, is_cancelled)
+        } else if g.glimmer_model.is_some() {
+            self.generate_chat_glimmer(&mut g, req, on_prefill_done, on_event, is_cancelled)
+        } else {
+            // Fall through to Inkling-2-Mini path below by wrapping in a block
+            return {
+                drop(_req_span);
+                let _inkling_span = crate::observability::SignpostSpan::begin("generate_chat_inkling2");
+                let r = self.generate_chat_inkling2_body(&mut g, req, on_prefill_done, on_event, is_cancelled);
+                if let Ok(ref s) = r {
+                    crate::observability::RequestMetrics {
+                        model_id: g.active_model_id.clone(),
+                        prompt_tokens: s.prompt_tokens,
+                        cached_prompt_tokens: s.cached_prompt_tokens,
+                        completion_tokens: s.completion_tokens,
+                        ttft_ms: g.last_ttft_ms as f64,
+                        total_ms: req_started.elapsed().as_secs_f64() * 1000.0,
+                        decode_tok_s: g.decode_tok_s as f64,
+                        prefill_tok_s: g.prefill_tok_s as f64,
+                        spec_accept_rate: g.dspark.stats().avg_accepted_tokens as f64,
+                        achieved_bw_gbs: (INKLING2_ACTIVE_BYTES_PER_DECODE * g.decode_tok_s as f64) / 1e9,
+                        finish_reason: s.finish_reason.clone(),
+                    }
+                    .emit_tracing_summary();
+                }
+                r
+            };
+        };
+        if let Ok(ref s) = res {
+            let active_bytes = if g.qwen4_model.is_some() {
+                QWEN4_ACTIVE_BYTES_PER_DECODE
+            } else {
+                GLIMMER_ACTIVE_BYTES_PER_DECODE
+            };
+            crate::observability::RequestMetrics {
+                model_id: g.active_model_id.clone(),
+                prompt_tokens: s.prompt_tokens,
+                cached_prompt_tokens: s.cached_prompt_tokens,
+                completion_tokens: s.completion_tokens,
+                ttft_ms: g.last_ttft_ms as f64,
+                total_ms: req_started.elapsed().as_secs_f64() * 1000.0,
+                decode_tok_s: g.decode_tok_s as f64,
+                prefill_tok_s: g.prefill_tok_s as f64,
+                spec_accept_rate: g.dspark.stats().avg_accepted_tokens as f64,
+                achieved_bw_gbs: (active_bytes * g.decode_tok_s as f64) / 1e9,
+                finish_reason: s.finish_reason.clone(),
+            }
+            .emit_tracing_summary();
         }
-        if g.glimmer_model.is_some() {
-            return self.generate_chat_glimmer(&mut g, req, on_prefill_done, on_event, is_cancelled);
-        }
+        res
+    }
+
+    fn generate_chat_inkling2_body<P, F, C>(
+        &self,
+        g: &mut RuntimeInner,
+        req: &ChatCompletionRequest,
+        mut on_prefill_done: P,
+        mut on_event: F,
+        is_cancelled: C,
+    ) -> Result<GenerationSummary>
+    where
+        P: FnMut(PrefillReport),
+        F: FnMut(ParsedStreamEvent),
+        C: Fn() -> bool,
+    {
         let default_effort = g.config.default_reasoning_effort;
         let prompt_str = render_inkling2_prompt(req, default_effort);
 
@@ -1183,11 +1332,17 @@ impl GallopRuntime {
         let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
             if l1_exact_append {
                 CachePlan::L1Append(l1_len)
+            } else if let Some(idx) = l1_ckpt_idx {
+                CachePlan::L1Rewind(idx)
             } else {
-                CachePlan::L1Rewind(l1_ckpt_idx.unwrap())
+                CachePlan::Miss
             }
         } else if l2_len >= l3_avail_len && l2_len > 0 {
-            CachePlan::L2Restore(l2_match.unwrap())
+            if let Some(m) = l2_match {
+                CachePlan::L2Restore(m)
+            } else {
+                CachePlan::Miss
+            }
         } else if l3_avail_len > 0 {
             CachePlan::L3Restore
         } else {
@@ -1617,7 +1772,7 @@ impl GallopRuntime {
                     let (outcome, eff_acc, pre_pos) = {
                         let inner = &mut *g;
                         let model = inner.model.as_mut().context("Metal model not loaded")?;
-                        let dm = inner.dspark_model.as_mut().expect("dspark_model present");
+                        let dm = inner.dspark_model.as_mut().context("dspark_model not loaded")?;
                         let proposal = dm.propose_block(model, next_tok, k_use, temp, &mut rng);
 
                         let pre_pos = model.kv_arena.current_seq_len;
@@ -1728,7 +1883,7 @@ impl GallopRuntime {
                         }
                     }
 
-                    next_tok = *outcome.committed_tokens.last().unwrap();
+                    next_tok = *outcome.committed_tokens.last().unwrap_or(&next_tok);
                 } else {
                     // Fallback: suffix 4-gram speculation ONLY if neural DSpark is unavailable/unsynced;
                     // otherwise run pure B=1 fast path (~41 tok/s) while keeping DSpark context KV in lockstep!
@@ -1799,7 +1954,7 @@ impl GallopRuntime {
                                 }
                             }
                         }
-                        next_tok = *outcome.committed_tokens.last().unwrap();
+                        next_tok = *outcome.committed_tokens.last().unwrap_or(&next_tok);
                     } else {
                         let compute_frnn = b1_cooldown <= 1;
                         b1_cooldown = b1_cooldown.saturating_sub(1);
@@ -1997,11 +2152,17 @@ impl GallopRuntime {
         let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
             if l1_exact_append {
                 Q4CachePlan::L1Append(l1_len)
+            } else if let Some(idx) = l1_ckpt_idx {
+                Q4CachePlan::L1Rewind(idx)
             } else {
-                Q4CachePlan::L1Rewind(l1_ckpt_idx.unwrap())
+                Q4CachePlan::Miss
             }
         } else if l2_len >= l3_avail_len && l2_len > 0 {
-            Q4CachePlan::L2Restore(l2_match.unwrap())
+            if let Some(m) = l2_match {
+                Q4CachePlan::L2Restore(m)
+            } else {
+                Q4CachePlan::Miss
+            }
         } else if l3_avail_len > 0 {
             Q4CachePlan::L3Restore
         } else {
@@ -2547,7 +2708,7 @@ impl GallopRuntime {
                                 (guard, out)
                             };
                             let acc = out.accepted_draft_count;
-                            let next = *out.committed_tokens.last().unwrap();
+                            let next = *out.committed_tokens.last().unwrap_or(&next_tok);
                             m.rollback_speculative(guard, &block[..1 + acc]);
                             (acc, next)
                         }
@@ -2779,7 +2940,11 @@ impl GallopRuntime {
         let plan = if l1_len >= l2_len && l1_len >= l3_avail_len && l1_len > 0 {
             GlimmerCachePlan::L1Reuse(l1_len)
         } else if l2_len >= l3_avail_len && l2_len > 0 {
-            GlimmerCachePlan::L2Restore(l2_match.unwrap())
+            if let Some(m) = l2_match {
+                GlimmerCachePlan::L2Restore(m)
+            } else {
+                GlimmerCachePlan::Miss
+            }
         } else if l3_avail_len > 0 {
             GlimmerCachePlan::L3Restore
         } else {
@@ -2915,9 +3080,13 @@ impl GallopRuntime {
             let mut emitted_tool_call = false;
 
             let mut dflash_zero_streak: usize = 0;
+            let mut dflash_slow_streak: usize = 0;
             let mut dflash_cooldown: usize = 0;
+            let mut suffix_zero_streak: usize = 0;
+            let mut suffix_cooldown: usize = 0;
             let mut pending_inject: Option<(usize, usize)> = None;
-            let mut ema_t8_ms: f32 = 158.0;
+            let mut ema_b1_ms: f32 = 53.0;
+            let mut ema_t8_ms: f32 = 160.0;
             let mut ema_t16_ms: f32 = 220.0;
             let t_prefill = Instant::now();
             let mut logits = Vec::with_capacity(vocab_sz);
@@ -3070,17 +3239,107 @@ impl GallopRuntime {
                     break;
                 }
 
-                // Lossless DFlash-2 parallel block drafting + single-pass B=16 dense MMA verification!
-                // Supports BOTH greedy (T=0, zero-copy GPU argmax) and exact sampled (T>0) rejection sampling!
-                let can_dflash = use_dflash
-                    && dflash_cooldown == 0
-                    && max_new.saturating_sub(completion_tokens) >= 4
+                let room_ok = max_new.saturating_sub(completion_tokens) >= 4
                     && g.glimmer_model
                         .as_ref()
                         .map(|m| m.seq_pos() + 16 <= max_ctx)
                         .unwrap_or(false);
 
-                if can_dflash {
+                // Tier 1: Zero-cost adaptive Suffix N-gram Hybrid Drafter (skips 32ms DFlash-2 draft!)
+                let suffix_proposal = if room_ok
+                    && suffix_cooldown == 0
+                    && g.live_seq_tokens.len() >= 6
+                {
+                    let min_ng = if temperature <= 1e-5 { 4 } else { 5 };
+                    let hist = &g.live_seq_tokens[..g.live_seq_tokens.len() - 1];
+                    propose_suffix_draft_min_ngram(hist, next_tok, min_ng, 7)
+                } else {
+                    None
+                };
+
+                // Tier 2: Lossless DFlash-2 parallel block drafting + single-pass B=8/B=16 verify
+                let can_dflash = use_dflash && dflash_cooldown == 0 && room_ok;
+
+                if let Some(sp) = suffix_proposal {
+                    let vlen = sp.draft_tokens.len();
+                    let mut verify_in = Vec::with_capacity(1 + vlen);
+                    verify_in.push(next_tok);
+                    verify_in.extend_from_slice(&sp.draft_tokens);
+                    let (accepted, bonus_tok, start_pos) = {
+                        let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
+                        // CRITICAL: flush deferred taps BEFORE verify overwrites m.scratch.tap_hidden!
+                        if use_dflash {
+                            if let Some((inj_pos, inj_n)) = pending_inject.take() {
+                                if let Some(df) = g.glimmer_dflash.model.as_mut() {
+                                    df.inject_from_target_taps(m, inj_pos, inj_n)?;
+                                }
+                            }
+                        }
+                        let start_pos = m.seq_pos();
+                        let (acc, bonus) = if temperature <= 1e-5 {
+                            let target_argmax = m.forward_batch_verify_greedy(&verify_in, use_dflash)?;
+                            let mut a = 0usize;
+                            while a < vlen && target_argmax[a] == sp.draft_tokens[a] {
+                                a += 1;
+                            }
+                            (a, target_argmax[a])
+                        } else {
+                            let cand_ids: Vec<Vec<u32>> =
+                                sp.draft_tokens.iter().map(|&t| vec![t]).collect();
+                            let q_probs: Vec<Vec<f32>> = vec![vec![1.0f32]; vlen];
+                            m.forward_batch_verify_sampled_gpu(
+                                &verify_in,
+                                use_dflash,
+                                temperature,
+                                &cand_ids,
+                                &q_probs,
+                                &mut dflash_rng,
+                            )?
+                        };
+                        m.truncate_cache(start_pos + acc + 1);
+                        (acc, bonus, start_pos)
+                    };
+                    if use_dflash {
+                        pending_inject = Some((start_pos, accepted + 1));
+                    }
+                    g.glimmer_dflash.total_steps += 1;
+                    g.glimmer_dflash.total_drafted += vlen as u64;
+                    g.glimmer_dflash.total_accepted += accepted as u64;
+                    if accepted == 0 {
+                        suffix_zero_streak += 1;
+                        if suffix_zero_streak >= 2 {
+                            suffix_cooldown = 8;
+                            suffix_zero_streak = 0;
+                        }
+                    } else {
+                        suffix_zero_streak = 0;
+                    }
+
+                    let mut stopped = false;
+                    for &d_tok in &sp.draft_tokens[..accepted] {
+                        if is_cancelled() {
+                            finish_reason = "cancelled".into();
+                            stopped = true;
+                            break;
+                        }
+                        if emit_token(
+                            d_tok,
+                            &mut completion_tokens,
+                            &mut g.total_tokens_generated,
+                            &mut g.live_seq_tokens,
+                            &mut finish_reason,
+                            &mut emitted_tool_call,
+                        ) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                    next_tok = bonus_tok;
+                } else if can_dflash {
+                    suffix_cooldown = suffix_cooldown.saturating_sub(1);
                     let t_cycle = Instant::now();
                     let (verify_drafts, accepted, bonus_tok, start_pos) = if temperature <= 1e-5 {
                         let (verify_drafts, target_argmax, start_pos) = {
@@ -3171,15 +3430,24 @@ impl GallopRuntime {
                     g.glimmer_dflash.total_drafted += verify_drafts.len() as u64;
                     g.glimmer_dflash.total_accepted += accepted as u64;
 
-                    // Cooldown safeguard: pause speculation for 4 tokens after 3 consecutive 0-accept steps
+                    // Throughput-optimal fallback gate: pause DFlash-2 for 8 tokens if below 92% of pure B=1
+                    // for 4 consecutive steps OR after 3 consecutive 0-accept steps!
+                    let step_tps = (n_committed as f32) * 1000.0 / cycle_ms.max(1.0);
+                    let b1_tps = 1000.0 / ema_b1_ms.max(1.0);
+                    if step_tps < 0.92 * b1_tps {
+                        dflash_slow_streak += 1;
+                    } else {
+                        dflash_slow_streak = 0;
+                    }
                     if accepted == 0 {
                         dflash_zero_streak += 1;
-                        if dflash_zero_streak >= 3 {
-                            dflash_cooldown = 4;
-                            dflash_zero_streak = 0;
-                        }
                     } else {
                         dflash_zero_streak = 0;
+                    }
+                    if dflash_zero_streak >= 3 || dflash_slow_streak >= 4 {
+                        dflash_cooldown = 8;
+                        dflash_zero_streak = 0;
+                        dflash_slow_streak = 0;
                     }
 
                     let mut stopped = false;
@@ -3206,6 +3474,7 @@ impl GallopRuntime {
                     }
                     next_tok = bonus_tok;
                 } else {
+                    suffix_cooldown = suffix_cooldown.saturating_sub(1);
                     if use_dflash {
                         dflash_cooldown = dflash_cooldown.saturating_sub(1);
                     }
@@ -3219,12 +3488,17 @@ impl GallopRuntime {
                             }
                         }
                         let start_pos = m.seq_pos();
+                        let t_b1 = Instant::now();
                         let tok = if temperature <= 1e-5 {
                             m.forward_decode_argmax_gpu(next_tok, use_dflash)?
                         } else {
                             let logits_slice = m.forward_decode_logits_slice(next_tok, use_dflash)?;
                             sample_temperature_fast(&logits_slice[..vocab_sz], temperature, &mut rng)
                         };
+                        let b1_ms = t_b1.elapsed().as_secs_f32() * 1000.0;
+                        if b1_ms > 1.0 && b1_ms < 500.0 {
+                            ema_b1_ms = ema_b1_ms * 0.8 + b1_ms * 0.2;
+                        }
                         if use_dflash {
                             if let Some(df) = g.glimmer_dflash.model.as_mut() {
                                 df.inject_from_target_taps(m, start_pos, 1)?;

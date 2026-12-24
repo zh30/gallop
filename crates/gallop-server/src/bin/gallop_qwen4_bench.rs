@@ -211,6 +211,7 @@ fn main() -> Result<()> {
         println!("  MoE Shared (40L)   : {:6.2} ms ( 71 MB -> {:.0} GB/s)", p.moe_shared_ms, 71.0 / p.moe_shared_ms.max(0.01));
         println!("  LM Head (248K)     : {:6.2} ms (286 MB -> {:.0} GB/s)", p.lm_head_ms, 286.0 / p.lm_head_ms.max(0.01));
         println!("  (Sum of separate-CB stages: {:6.2} ms)", stage_sum);
+        println!("\n{}", model.profile_bandwidth_ledger(9707)?.format_table());
     }
 
     if cli.test_sparse_qsa {

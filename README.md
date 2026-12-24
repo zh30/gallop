@@ -4,12 +4,12 @@
 
 # Gallop
 
-**Pure-Rust + Hand-Written Metal 4 Local LLM Engine & Native GPUI macOS App**
+**Pure-Rust + Hand-Written MSL 3.2 (Metal 4 Forward Path) Local LLM Engine & Native GPUI macOS App**
 
 Engineered for **Apple Silicon** (`M2 Max` 64 GB UMA roofline-tuned) with first-class **Claude Code** & **Pi Agent** integration.
 
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust)](https://www.rust-lang.org/)
-[![Metal 4](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20(MSL%203.2)-111111?logo=apple)](https://developer.apple.com/metal/)
+[![MSL 3.2](https://img.shields.io/badge/Apple%20Silicon-MSL%203.2%20(Metal%204%20ready)-111111?logo=apple)](https://developer.apple.com/metal/)
 [![macOS](https://img.shields.io/badge/macOS-14%2B%20GPUI-0071e3?logo=apple)](https://www.gpui.rs/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
@@ -23,10 +23,11 @@ Engineered for **Apple Silicon** (`M2 Max` 64 GB UMA roofline-tuned) with first-
 
 **Gallop** runs large Mixture-of-Experts and looped-transformer models directly on Apple Silicon with **zero Python, zero C++ FFI tax, and zero cloud round-trips** — purpose-built for long-context coding agents like **Claude Code** and **Pi Agent**.
 
-- **100% Pure Rust + Hand-Written MSL Kernels (`objc2-metal`)**: Runtime-compiled Metal shaders (no Xcode install required), saturating **305–308 GB/s** on Apple M2 Max's 400 GB/s unified memory bus.
+- **100% Pure Rust + Hand-Written MSL 3.2 Kernels (`objc2-metal`)**: Runtime-compiled Metal shaders (no Xcode install required) with `MTLBinaryArchive` caching and a forward-compatible Metal 4 Tensor API (`mpp::tensor_ops`) compile path, saturating **305–308 GB/s** on peak kernels on Apple M2 Max's 400 GB/s unified memory bus.
 - **Native Multi-Model Engine**:
   - **Qwen4-35B-A3B** (4-bit MLX affine & Uncensored variants): Full 40-layer hybrid **30× Gated DeltaNet + 10× QSA Sparse Attention**, **4-stream Hyper-Connections**, **256-expert Top-8 MoE + Shared Expert**, and **zero-VRAM MMap PLE** (`10.7 GiB` streamed from SSD/OS page cache, leaving `18.4 GiB` GPU footprint).
   - **Inkling-2-Mini**: Zero-copy native **NVFP4** (E2M1) & **MXFP8** (E4M3FN) execution, exact 48-logical-layer Looped Core with Attention Residuals (`AttnRes`), SITU activation, and GPU-resident **DSpark MTP** (`mtp.safetensors`) neural speculator.
+  - **Muse Glimmer 1.5 30B INT4** (text-only): Official **fractional_q4** (`gs=256`) + dynamic **INT8** activations (W4A8), 52-layer dense GQA (SWA 2048 + 13 global KV layers), FlashAttention-2, GPU-side sampled verify, and L1/L2/L3 prefix cache. Loads LM shards 1–3 (~14.4 GiB disk; vision shard skipped).
 - **Lossless Speculative Decoding**:
   - Qwen4 zero-VRAM adaptive 6→4→3-gram suffix drafter + batched `B=2..8` weight-sharing verify + **`0.91 ms` bit-exact GPU DeltaNet/Conv rollback** (mathematically lossless for both greedy and sampled decoding).
   - Inkling-2-Mini native DSpark neural draft + exact rejection sampling.
@@ -49,8 +50,9 @@ Measured on real weights with `0` NaNs and exact greedy/speculative parity:
 | **Qwen4-35B-A3B** (4-bit) | Coding Edit Lossless Speculative | **`96.26 tok/s`** | `64/64` bit-exact, `B=8` verify max **`145.5 tok/s`** |
 | **Qwen4-35B-A3B** (4-bit) | Live `/v1/messages` Sampled Refactor (`T=0.6`) | **`86.20 tok/s`** | Avg `6.06` accepted tok/step (`0` extra VRAM) |
 | **Qwen4-35B-A3B** (4-bit) | Dense / 12K Sparse Prefill (`chunk=2048`) | **`1,110.8 / 1,062.1 tok/s`** | `1.84 s` / `1.93 s` per 2,048 tokens |
-| **Inkling-2-Mini** (NVFP4/MXFP8) | `B=1` Decode (`seq=64` / `seq=19K`) | **`44.0 / 40.8 tok/s`** | `22.7 / 24.5 ms/tok`, `241.8 GB/s` eff. BW |
+| **Inkling-2-Mini** (NVFP4/MXFP8) | `B=1` Decode (`seq=64` / `seq=19K`) | **`44.0 / 40.8 tok/s`** | `22.7 / 24.5 ms/tok`, `143 / 165 GB/s` eff. BW (`3.25 / 4.04 GB/tok`) |
 | **Inkling-2-Mini** (NVFP4/MXFP8) | Prefill (`512 tok`) | **`415.8 tok/s`** | `100%` bit-exact SWA+Conv rollback verified |
+| **Muse Glimmer 1.5 30B** (INT4) | Text-only W4A8 (`seq=2048` SWA) | See `gallop-glimmer-bench` | Dynamic INT8 act, FlashAttention-2, GPU sampled verify |
 
 ---
 
@@ -67,10 +69,10 @@ flowchart LR
         IPC["UDS IPC Server"] --> RT
         RT --> CACHE["3-Tier Prefix Cache<br/>L1 Live · L2 UMA · L3 NVMe"]
         RT --> SPEC["Lossless Speculator<br/>Suffix N-gram / DSpark MTP"]
-        RT --> ENG["Model Engines<br/>Qwen4-35B-A3B · Inkling-2-Mini"]
+        RT --> ENG["Model Engines<br/>Qwen4 · Inkling-2 · Glimmer 1.5 INT4"]
     end
 
-    ENG --> METAL["gallop-metal<br/>Hand-Written Metal 4 (MSL 3.2)<br/>Zero-Copy UMA Weights & States"]
+    ENG --> METAL["gallop-metal<br/>Hand-Written MSL 3.2 (Metal 4 ready)<br/>Zero-Copy UMA Weights & States"]
 ```
 
 ### Workspace Layout
@@ -106,6 +108,12 @@ mkdir -p ~/.gallop/models/Qwen4-35B-A3B-4bit
 mkdir -p ~/.gallop/models/Inkling-2-Mini
 huggingface-cli download thinkingmachines/Inkling-2-Mini \
   --local-dir ~/.gallop/models/Inkling-2-Mini
+
+# Option C: Muse Glimmer 1.5 30B INT4 (text-only, LM shards 1-3, ~14.4 GiB)
+mkdir -p ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4
+huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --local-dir ~/.gallop/models/Muse-Glimmer-1.5-30B-INT4 \
+  --exclude "model-00004-of-00004.safetensors"
 ```
 
 ### 2. Build & Bundle
@@ -178,7 +186,7 @@ cargo test --release --workspace
 
 ## Privacy & Security
 
-- **100% Local Loopback**: `gallopd` binds strictly to `127.0.0.1` — no external telemetry, no cloud calls, no remote weight execution.
+- **100% Local Loopback + Request Guard**: `gallopd` binds strictly to `127.0.0.1`, validates loopback `Host` headers, rejects cross-origin browser requests (`Origin`), and supports optional `GALLOP_API_KEY` (`Authorization: Bearer` / `x-api-key`).
 - **Non-Destructive Config Sync**: `--sync-claude` and `--sync-pi` preserve existing user preferences and create timestamped `.gallop-bak-*` backups before writing.
 - **Zeroize KV**: Explicit memory scrubbing for sensitive local coding sessions.
 

@@ -9390,3 +9390,142 @@ kernel void dspark_argmax_finalize(
         draft_tokens[p.step] = win;
     }
 }
+
+// GPU Softmax Temperature Sampler for Inkling-2-Mini (P0-3 #3 & P2-1):
+kernel void inkling_sample_logits_pass1_f32(
+    device const float* logits [[buffer(0)]],
+    device float* part_max [[buffer(1)]],
+    device float* part_sum [[buffer(2)]],
+    device uint* part_nan [[buffer(3)]],
+    constant uint& vocab_size [[buffer(4)]],
+    constant float& inv_temp [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint num_tg = 256u;
+    float local_max = -INFINITY;
+    uint local_nan = 0u;
+    for (uint i = tgid * 256u + tid; i < vocab_size; i += num_tg * 256u) {
+        float v = logits[i];
+        if (!isfinite(v)) {
+            if (isnan(v)) local_nan = 1u;
+            continue;
+        }
+        if (v > local_max) local_max = v;
+    }
+    threadgroup float sm_m[256];
+    threadgroup uint sm_n[256];
+    sm_m[tid] = local_max;
+    sm_n[tid] = local_nan;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            if (sm_m[tid + stride] > sm_m[tid]) sm_m[tid] = sm_m[tid + stride];
+            sm_n[tid] |= sm_n[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float chunk_max = sm_m[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float local_sum = 0.0f;
+    if (isfinite(chunk_max)) {
+        for (uint i = tgid * 256u + tid; i < vocab_size; i += num_tg * 256u) {
+            float v = logits[i];
+            if (isfinite(v)) {
+                float scaled = (v - chunk_max) * inv_temp;
+                if (scaled > -24.0f) local_sum += exp(scaled);
+            }
+        }
+    }
+    sm_m[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) sm_m[tid] += sm_m[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        part_max[tgid] = chunk_max;
+        part_sum[tgid] = sm_m[0];
+        part_nan[tgid] = sm_n[0];
+    }
+}
+
+kernel void inkling_sample_logits_pass2_f32(
+    device const float* logits [[buffer(0)]],
+    device const float* part_max [[buffer(1)]],
+    device const float* part_sum [[buffer(2)]],
+    device const uint* part_nan [[buffer(3)]],
+    device uint* out_u32 [[buffer(4)]],
+    constant uint& vocab_size [[buffer(5)]],
+    constant float& inv_temp [[buffer(6)]],
+    constant float& uniform_u [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sm_m[256];
+    threadgroup uint sm_n[256];
+    sm_m[tid] = part_max[tid];
+    sm_n[tid] = part_nan[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            if (sm_m[tid + stride] > sm_m[tid]) sm_m[tid] = sm_m[tid + stride];
+            sm_n[tid] |= sm_n[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float global_max = sm_m[0];
+    uint any_nan = sm_n[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rescaled = 0.0f;
+    if (isfinite(global_max) && isfinite(part_max[tid])) {
+        float diff = (part_max[tid] - global_max) * inv_temp;
+        if (diff > -24.0f) rescaled = part_sum[tid] * exp(diff);
+    }
+    sm_m[tid] = rescaled;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint c = 0u; c < 256u; ++c) total += sm_m[c];
+        if (total <= 0.0f || !isfinite(global_max)) {
+            out_u32[0] = 0u;
+            out_u32[1] = as_type<uint>(0.0f);
+            out_u32[2] = 1u;
+            out_u32[3] = 0u;
+            return;
+        }
+        float target = clamp(uniform_u, 0.0f, 0.999999f) * total;
+        float acc = 0.0f;
+        uint chosen_tg = 255u;
+        float tg_start = 0.0f;
+        for (uint c = 0u; c < 256u; ++c) {
+            if (acc + sm_m[c] >= target) { chosen_tg = c; tg_start = acc; break; }
+            acc += sm_m[c];
+        }
+        float rem = max(0.0f, target - tg_start);
+        float c_acc = 0.0f;
+        uint win = 0u;
+        float win_w = 0.0f;
+        for (uint i = chosen_tg * 256u; i < vocab_size; i += 256u * 256u) {
+            for (uint j = 0u; j < 256u && (i + j) < vocab_size; ++j) {
+                uint idx = i + j;
+                float v = logits[idx];
+                if (!isfinite(v)) continue;
+                float scaled = (v - global_max) * inv_temp;
+                if (scaled <= -24.0f) continue;
+                float w = exp(scaled);
+                win = idx; win_w = w; c_acc += w;
+                if (c_acc >= rem) {
+                    out_u32[0] = win;
+                    out_u32[1] = as_type<uint>(win_w / total);
+                    out_u32[2] = any_nan;
+                    out_u32[3] = 0u;
+                    return;
+                }
+            }
+        }
+        out_u32[0] = win;
+        out_u32[1] = as_type<uint>(win_w / total);
+        out_u32[2] = any_nan;
+        out_u32[3] = 0u;
+    }
+}

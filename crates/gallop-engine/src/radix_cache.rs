@@ -286,6 +286,7 @@ pub fn compute_model_fingerprint_with_precision(
         KvPrecision::Fp16 => feed(b"gallop-inkling2-q4attn-fp16kv-logicalswa-v2"),
         KvPrecision::Q8_0 => feed(b"gallop-inkling2-q4attn-q8fullkv-logicalswa-v2"),
     }
+    feed(&crate::prefix_cache::KERNEL_LAYOUT_VERSION.to_le_bytes());
     feed(&main_weight_bytes.to_le_bytes());
     if let Ok(cfg_bytes) = fs::read(model_dir.join("config.json")) {
         feed(&cfg_bytes);
@@ -696,6 +697,68 @@ impl TieredPrefixCache {
     }
 }
 
+impl crate::prefix_cache::PrefixCacheBackend for TieredPrefixCache {
+    fn model_fingerprint(&self) -> u64 {
+        self.model_fingerprint
+    }
+
+    fn set_model_fingerprint(&mut self, fp: u64) {
+        TieredPrefixCache::set_model_fingerprint(self, fp);
+    }
+
+    fn trim_l2_to_budget(&mut self, max_bytes: usize) {
+        while self.l2_used_bytes > max_bytes && !self.l2_entries.is_empty() {
+            if let Some((idx, _)) = self
+                .l2_entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.pinned, e.last_access))
+            {
+                let mut evicted = self.l2_entries.remove(idx);
+                self.l2_used_bytes = self.l2_used_bytes.saturating_sub(evicted.snap.byte_size());
+                if let Some(s) = Arc::get_mut(&mut evicted.snap) {
+                    s.zeroize();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn purge_l2(&mut self) {
+        for mut e in self.l2_entries.drain(..) {
+            if let Some(s) = Arc::get_mut(&mut e.snap) {
+                s.zeroize();
+            }
+        }
+        self.l2_used_bytes = 0;
+    }
+
+    fn summary(&self) -> crate::prefix_cache::PrefixCacheSummary {
+        let l3_bytes: u64 = self.l3_entries.iter().map(|e| e.file_bytes).sum();
+        crate::prefix_cache::PrefixCacheSummary {
+            l2_entries: self.l2_entries.len(),
+            l2_bytes: self.l2_used_bytes,
+            l3_entries: self.l3_entries.len(),
+            l3_bytes,
+        }
+    }
+}
+
+fn read_u32_le(slice: &[u8]) -> std::io::Result<u32> {
+    let bytes: [u8; 4] = slice.try_into().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated u32 field")
+    })?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(slice: &[u8]) -> std::io::Result<u64> {
+    let bytes: [u8; 8] = slice.try_into().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated u64 field")
+    })?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 fn read_gkv_header(path: &Path) -> std::io::Result<(u64, u64, Vec<u32>, u64)> {
     let meta = fs::metadata(path)?;
     let mut f = BufReader::new(File::open(path)?);
@@ -704,19 +767,19 @@ fn read_gkv_header(path: &Path) -> std::io::Result<(u64, u64, Vec<u32>, u64)> {
     if &hdr[0..4] != GKV_MAGIC {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad GKV magic"));
     }
-    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let ver = read_u32_le(&hdr[4..8])?;
     if ver != GKV_VERSION && ver != GKV_VERSION_Q8 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported GKV version"));
     }
-    let fp = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    let token_hash = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-    let n_tokens = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
+    let fp = read_u64_le(&hdr[8..16])?;
+    let token_hash = read_u64_le(&hdr[16..24])?;
+    let n_tokens = read_u32_le(&hdr[24..28])? as usize;
     let mut tok_bytes = vec![0u8; n_tokens * 4];
     f.read_exact(&mut tok_bytes)?;
-    let tokens: Vec<u32> = tok_bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
+    let mut tokens = Vec::with_capacity(n_tokens);
+    for c in tok_bytes.chunks_exact(4) {
+        tokens.push(read_u32_le(c)?);
+    }
     if fnv1a_u32(&tokens) != token_hash {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "token hash mismatch"));
     }
@@ -724,25 +787,25 @@ fn read_gkv_header(path: &Path) -> std::io::Result<(u64, u64, Vec<u32>, u64)> {
 }
 
 fn load_gkv_full(path: &Path, expected_fp: u64) -> std::io::Result<FullPrefixSnapshot> {
-    let mut f = BufReader::with_capacity(4 * 1024 * 1024, File::open(path)?);
+    let mut f = crate::prefix_cache::open_reader_nocache(path)?;
     let mut hdr = [0u8; GKV_HEADER_BYTES];
     f.read_exact(&mut hdr)?;
-    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let ver = read_u32_le(&hdr[4..8])?;
     if &hdr[0..4] != GKV_MAGIC || (ver != GKV_VERSION && ver != GKV_VERSION_Q8) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid GKV header"));
     }
     let full_kv_q8 = ver == GKV_VERSION_Q8;
-    let fp = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let fp = read_u64_le(&hdr[8..16])?;
     if fp != expected_fp {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "model fingerprint mismatch"));
     }
-    let token_hash = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-    let n_tokens = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-    let n_full_layers = u32::from_le_bytes(hdr[28..32].try_into().unwrap()) as usize;
-    let n_swa_layers = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
-    let swa_valid_frames = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
-    let kv_dim = u32::from_le_bytes(hdr[40..44].try_into().unwrap()) as usize;
-    let conv_len_f32 = u32::from_le_bytes(hdr[44..48].try_into().unwrap()) as usize;
+    let token_hash = read_u64_le(&hdr[16..24])?;
+    let n_tokens = read_u32_le(&hdr[24..28])? as usize;
+    let n_full_layers = read_u32_le(&hdr[28..32])? as usize;
+    let n_swa_layers = read_u32_le(&hdr[32..36])? as usize;
+    let swa_valid_frames = read_u32_le(&hdr[36..40])? as usize;
+    let kv_dim = read_u32_le(&hdr[40..44])? as usize;
+    let conv_len_f32 = read_u32_le(&hdr[44..48])? as usize;
 
     let mut tokens = vec![0u32; n_tokens];
     f.read_exact(bytemuck::cast_slice_mut(&mut tokens))?;
@@ -788,11 +851,11 @@ fn load_gkv_full(path: &Path, expected_fp: u64) -> std::io::Result<FullPrefixSna
     if f.read_exact(&mut tag).is_ok() && &tag == b"DSPK" {
         let mut meta = [0u8; 40];
         if f.read_exact(&mut meta).is_ok() {
-            let kv_len = u64::from_le_bytes(meta[0..8].try_into().unwrap()) as usize;
-            let l0 = u64::from_le_bytes(meta[8..16].try_into().unwrap()) as usize;
-            let l1 = u64::from_le_bytes(meta[16..24].try_into().unwrap()) as usize;
-            let l2 = u64::from_le_bytes(meta[24..32].try_into().unwrap()) as usize;
-            let f_len = u64::from_le_bytes(meta[32..40].try_into().unwrap()) as usize;
+            let kv_len = read_u64_le(&meta[0..8])? as usize;
+            let l0 = read_u64_le(&meta[8..16])? as usize;
+            let l1 = read_u64_le(&meta[16..24])? as usize;
+            let l2 = read_u64_le(&meta[24..32])? as usize;
+            let f_len = read_u64_le(&meta[32..40])? as usize;
             let mut k0 = vec![0u16; l0];
             let mut v0 = vec![0u16; l0];
             let mut k1 = vec![0u16; l1];
@@ -854,6 +917,7 @@ fn save_gkv_atomic(
     let tmp_path = cache_dir.join(format!(".tmp-{:016x}-{}.gkv", token_hash, snap.tokens.len()));
     {
         let file = File::create(&tmp_path)?;
+        crate::prefix_cache::set_file_nocache(&file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -48,7 +48,9 @@ pub fn sync_pi_agent_models_json(
     if !root.is_object() {
         root = json!({});
     }
-    let root_obj = root.as_object_mut().unwrap();
+    let Some(root_obj) = root.as_object_mut() else {
+        anyhow::bail!("pi models.json root is not a JSON object");
+    };
     if !root_obj.contains_key("$schema") {
         root_obj.insert(
             "$schema".to_string(),
@@ -94,10 +96,10 @@ pub fn sync_pi_agent_models_json(
         "models": model_entries
     });
 
-    providers
-        .as_object_mut()
-        .unwrap()
-        .insert("gallop-local".to_string(), gallop_provider);
+    let Some(providers_obj) = providers.as_object_mut() else {
+        anyhow::bail!("pi models.json providers field is not a JSON object");
+    };
+    providers_obj.insert("gallop-local".to_string(), gallop_provider);
 
     let formatted = serde_json::to_string_pretty(&root)?;
     std::fs::write(&target, formatted)

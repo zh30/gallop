@@ -240,8 +240,8 @@ pub fn encode_glimmer_matmul_frac_q4(
     out_dim: u32,
     seq_len: u32,
 ) {
-    if seq_len == 1 {
-        encode_glimmer_matmul_frac_q4_u4_2row(ctx, enc, x, w, y, in_dim, out_dim, 1);
+    if seq_len == 1 || (seq_len == 2 && in_dim % 512 == 0 && (w.packed.offset & 7) == 0) {
+        encode_glimmer_matmul_frac_q4_u4_2row(ctx, enc, x, w, y, in_dim, out_dim, seq_len);
     } else if seq_len <= 8 && (w.packed.offset & 7) == 0 {
         let pso = ctx.pipeline("glimmer_matmul_frac_q4_mma8x32_a8_f32");
         enc.setComputePipelineState(&pso);
@@ -826,7 +826,9 @@ pub fn encode_glimmer_gqa_prefill_f16(
         } else {
             start_pos + seq_len
         };
-        let num_splits: u32 = if span >= 1024 {
+        let num_splits: u32 = if span >= 8192 {
+            16
+        } else if span >= 1024 {
             8
         } else if span >= 256 {
             4
@@ -2339,8 +2341,8 @@ mod tests {
             }
         }
 
-        let p_out = ctx.alloc_buffer(16 * num_heads * 8 * head_dim * 4).unwrap();
-        let p_ml = ctx.alloc_buffer(16 * num_heads * 8 * 2 * 4).unwrap();
+        let p_out = ctx.alloc_buffer(16 * num_heads * 16 * head_dim * 4).unwrap();
+        let p_ml = ctx.alloc_buffer(16 * num_heads * 16 * 2 * 4).unwrap();
 
         for &(start_pos, seq_len, window, use_ring) in &[
             (0usize, 8usize, 0u32, false),
