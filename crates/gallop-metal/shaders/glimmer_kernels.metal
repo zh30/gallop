@@ -617,7 +617,6 @@ kernel void glimmer_matmul_frac_q4_qmv_fast_f32(
     uint lane = tid & 31u;
     uint row0 = tgid.x * 8u + sg * 4u;
     if (row0 >= out_dim) return;
-    uint last_row = min(3u, out_dim - 1u - row0);
 
     uint num_groups = in_dim >> 8;
     uint u2_per_row = in_dim >> 4;
@@ -637,9 +636,8 @@ kernel void glimmer_matmul_frac_q4_qmv_fast_f32(
         ulong s_off = s_base + ulong(b << 1);
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
-            uint src = min(r, last_row);
-            uint2 pw = w_u2[w_off + ulong(src) * ulong(u2_per_row)];
-            ulong si = s_off + ulong(src) * ulong(num_groups);
+            uint2 pw = w_u2[w_off + r * u2_per_row];
+            ulong si = s_off + r * num_groups;
             float sc = float(load_f16_u8(w_scale_f16, si));
             float bi = float(load_f16_u8(w_offset_f16, si)) * sc;
             res[r] += qmv_fast_dot16(pw, xt, sc, bi, sum_x);
@@ -650,7 +648,7 @@ kernel void glimmer_matmul_frac_q4_qmv_fast_f32(
     #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         float v = simd_sum(res[r]);
-        if (lane == 0u && r <= last_row) {
+        if (lane == 0u) {
             y[yb + ulong(r)] = v;
         }
     }
@@ -745,7 +743,7 @@ kernel void glimmer_matmul_frac_q4_fused4_qmv_fast_f32(
 }
 
 // Fused gate+up+SiLU qmv_fast (2 SGs x 2 rows x 2 matrices = 4 rows/TG sharing x_thread[16]!)
-// Grid: (ceil(inter_dim / 4), 1, 1), TG: (64, 1, 1)
+// Grid: (ceil(inter_dim / 4), rows, 1), TG: (64, 1, 1)
 kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
     device const float* x [[buffer(0)]],
     device const uint2* wg_u2 [[buffer(1)]],
@@ -757,14 +755,16 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
     device float* y [[buffer(7)]],
     constant uint& in_dim [[buffer(8)]],
     constant uint& inter_dim [[buffer(9)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    uint tgid = group.x;
+    x += group.y * in_dim;
+    y += group.y * inter_dim;
     uint sg = tid >> 5;
     uint lane = tid & 31u;
     uint row0 = tgid * 4u + sg * 2u;
     if (row0 >= inter_dim) return;
-    uint last_row = min(1u, inter_dim - 1u - row0);
 
     uint num_groups = in_dim >> 8;
     uint u2_per_row = in_dim >> 4;
@@ -783,9 +783,8 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
         ulong s_off_b = s_base + ulong(b << 1);
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
-            uint src = min(r, last_row);
-            ulong wi = w_off_b + ulong(src) * ulong(u2_per_row);
-            ulong si = s_off_b + ulong(src) * ulong(num_groups);
+            ulong wi = w_off_b + r * u2_per_row;
+            ulong si = s_off_b + r * num_groups;
             uint2 pg = wg_u2[wi];
             uint2 pu = wu_u2[wi];
             float scg = float(load_f16_u8(sg_f16, si));
@@ -800,7 +799,7 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
     for (uint r = 0u; r < 2u; ++r) {
         float g = simd_sum(rg[r]);
         float u = simd_sum(ru[r]);
-        if (lane == 0u && r <= last_row) {
+        if (lane == 0u) {
             y[row0 + r] = silu_f32(g) * u;
         }
     }
@@ -1382,7 +1381,7 @@ kernel void glimmer_matmul_frac_q4_fused4_f32(
 // =============================================================================
 // 8. Fused MLP Gate + Up + SiLU Fractional-Q4 GEMV (8-Lane Sub-SG, 8 Rows/TG!)
 // =============================================================================
-// Grid: (ceil(inter_dim / 8), 1, 1), TG: (64, 1, 1)
+// Grid: (ceil(inter_dim / 8), rows, 1), TG: (64, 1, 1)
 kernel void glimmer_matmul_frac_q4_fused2_silu_f32(
     device const float* x [[buffer(0)]],
     device const uint4* wg_u4 [[buffer(1)]],
@@ -1396,9 +1395,12 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_f32(
     constant uint& inter_dim [[buffer(9)]],
     constant uint& wg_byte_rem [[buffer(10)]],
     constant uint& wu_byte_rem [[buffer(11)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    uint tgid = group.x;
+    x += group.y * in_dim;
+    y += group.y * inter_dim;
     uint sg = tid >> 5;
     uint lane = tid & 31u;
     uint sub_id = lane >> 3;
@@ -2236,7 +2238,8 @@ kernel void glimmer_matmul_frac_q4_mma32x64_f32(
 // 10. Hardware MMA 64x64 Fractional-Q4 GEMM (High-Throughput Long Prefill!)
 // =============================================================================
 // Grid: (ceil(seq_len / 64), ceil(out_dim / 64), 1), TG: (128, 1, 1)
-kernel void glimmer_matmul_frac_q4_mma64x64_f32(
+template<bool FullTile>
+kernel void glimmer_mma64x64(
     device const float* x [[buffer(0)]],
     device const uint* w_packed [[buffer(1)]],
     device const uchar* w_scale_f16 [[buffer(2)]],
@@ -2253,10 +2256,12 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
     const uint n0 = tgid.y * 64u;
     if (m0 >= seq_len || n0 >= out_dim) return;
 
+    // Aligned full tiles need neither padding nor the generic boundary checks.
+    constexpr uint stride = FullTile ? 32u : 36u;
     threadgroup union {
         struct {
-            half As[64 * 36]; // 4,608 B
-            half Bs[64 * 36]; // 4,608 B -> 9,216 B (3 TGs/core!)
+            half As[64 * stride];
+            half Bs[64 * stride];
         } ab;
         half Cs[64 * 64];     // 8,192 B (single-wave epilogue!)
     } smem;
@@ -2292,15 +2297,15 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
     uint num_groups = in_dim >> 8;
     ulong w_row = ulong(gn) * ulong(words_per_row);
     ulong sb_row = ulong(gn) * ulong(num_groups);
-    threadgroup half4* as_dst4 = (threadgroup half4*)(smem.ab.As + row_local * 36u + x_h);
-    threadgroup half4* bs_dst4 = (threadgroup half4*)(smem.ab.Bs + row_local * 36u + x_h);
+    threadgroup half4* as_dst4 = (threadgroup half4*)(smem.ab.As + row_local * stride + x_h);
+    threadgroup half4* bs_dst4 = (threadgroup half4*)(smem.ab.Bs + row_local * stride + x_h);
 
     half sc = 0.0h;
     half bi = 0.0h;
 
     for (uint k0 = 0u; k0 < in_dim; k0 += 32u) {
         uint gk = k0 + x_h;
-        if (gm < seq_len && gk + 16u <= in_dim) {
+        if (FullTile || (gm < seq_len && gk + 16u <= in_dim)) {
             device const float4* xp = (device const float4*)(x + ulong(gm) * ulong(in_dim) + ulong(gk));
             as_dst4[0] = half4(xp[0]); as_dst4[1] = half4(xp[1]);
             as_dst4[2] = half4(xp[2]); as_dst4[3] = half4(xp[3]);
@@ -2310,21 +2315,23 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
         }
 
         if ((k0 & 255u) == 0u) {
-            if (h_local == 0u && gn < out_dim) {
+            if (FullTile || (h_local == 0u && gn < out_dim)) {
                 uint g = k0 >> 8;
                 float sc_f = float(load_f16_u8(w_scale_f16, sb_row + ulong(g)));
                 float off_f = float(load_f16_u8(w_offset_f16, sb_row + ulong(g)));
                 sc = half(sc_f);
                 bi = half(off_f * sc_f);
             }
-            uint leader = lane & ~1u;
-            sc = simd_shuffle(sc, leader);
-            bi = simd_shuffle(bi, leader);
+            if (!FullTile) {
+                uint leader = lane & ~1u;
+                sc = simd_shuffle(sc, leader);
+                bi = simd_shuffle(bi, leader);
+            }
         }
 
-        if (gn < out_dim) {
+        if (FullTile || gn < out_dim) {
             ulong u32_idx = w_row + ulong((k0 >> 3) + (h_local << 1));
-            if (w_bit_shift == 0u && (((ulong)w_packed & 7ul) == 0ul)) {
+            if (FullTile || (w_bit_shift == 0u && (((ulong)w_packed & 7ul) == 0ul))) {
                 device const uint2* w_u2 = (device const uint2*)w_packed;
                 unpack_frac_q4_16_u2_to_half4(w_u2[u32_idx >> 1], sc, bi, bs_dst4);
             } else {
@@ -2339,14 +2346,14 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, a2, a3, b0, b1, b2, b3;
-            simdgroup_load(b0, smem.ab.Bs + (sg_n +  0u) * 36u + kk, 36, ulong2(0, 0), true);
-            simdgroup_load(b1, smem.ab.Bs + (sg_n +  8u) * 36u + kk, 36, ulong2(0, 0), true);
-            simdgroup_load(b2, smem.ab.Bs + (sg_n + 16u) * 36u + kk, 36, ulong2(0, 0), true);
-            simdgroup_load(b3, smem.ab.Bs + (sg_n + 24u) * 36u + kk, 36, ulong2(0, 0), true);
-            simdgroup_load(a0, smem.ab.As + (sg_m +  0u) * 36u + kk, 36, ulong2(0, 0), false);
-            simdgroup_load(a1, smem.ab.As + (sg_m +  8u) * 36u + kk, 36, ulong2(0, 0), false);
-            simdgroup_load(a2, smem.ab.As + (sg_m + 16u) * 36u + kk, 36, ulong2(0, 0), false);
-            simdgroup_load(a3, smem.ab.As + (sg_m + 24u) * 36u + kk, 36, ulong2(0, 0), false);
+            simdgroup_load(b0, smem.ab.Bs + (sg_n +  0u) * stride + kk, stride, ulong2(0, 0), true);
+            simdgroup_load(b1, smem.ab.Bs + (sg_n +  8u) * stride + kk, stride, ulong2(0, 0), true);
+            simdgroup_load(b2, smem.ab.Bs + (sg_n + 16u) * stride + kk, stride, ulong2(0, 0), true);
+            simdgroup_load(b3, smem.ab.Bs + (sg_n + 24u) * stride + kk, stride, ulong2(0, 0), true);
+            simdgroup_load(a0, smem.ab.As + (sg_m +  0u) * stride + kk, stride, ulong2(0, 0), false);
+            simdgroup_load(a1, smem.ab.As + (sg_m +  8u) * stride + kk, stride, ulong2(0, 0), false);
+            simdgroup_load(a2, smem.ab.As + (sg_m + 16u) * stride + kk, stride, ulong2(0, 0), false);
+            simdgroup_load(a3, smem.ab.As + (sg_m + 24u) * stride + kk, stride, ulong2(0, 0), false);
             simdgroup_multiply_accumulate(c00, a0, b0, c00); simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c02, a0, b2, c02); simdgroup_multiply_accumulate(c03, a0, b3, c03);
             simdgroup_multiply_accumulate(c10, a1, b0, c10); simdgroup_multiply_accumulate(c11, a1, b1, c11);
@@ -2382,8 +2389,8 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
     #pragma unroll
     for (uint w = 0u; w < 4u; ++w) {
         uint row = er0 + w * 16u;
-        if (m0 + row < seq_len) {
-            if (n0 + ec0 + 8u <= out_dim) {
+        if (FullTile || m0 + row < seq_len) {
+            if (FullTile || n0 + ec0 + 8u <= out_dim) {
                 threadgroup const half4* src4 = (threadgroup const half4*)(smem.Cs + row * 64u + ec0);
                 device float4* dst4 = (device float4*)(y + ulong(m0 + row) * ulong(out_dim) + ulong(n0 + ec0));
                 dst4[0] = float4(src4[0]); dst4[1] = float4(src4[1]);
@@ -2395,6 +2402,16 @@ kernel void glimmer_matmul_frac_q4_mma64x64_f32(
         }
     }
 }
+
+template [[host_name("glimmer_matmul_frac_q4_mma64x64_f32")]]
+kernel void glimmer_mma64x64<false>(
+    device const float*, device const uint*, device const uchar*, device const uchar*,
+    device float*, constant uint&, constant uint&, constant uint&, constant uint&, uint2, uint);
+
+template [[host_name("glimmer_matmul_frac_q4_mma64x64_full_f32")]]
+kernel void glimmer_mma64x64<true>(
+    device const float*, device const uint*, device const uchar*, device const uchar*,
+    device float*, constant uint&, constant uint&, constant uint&, constant uint&, uint2, uint);
 
 // =============================================================================
 // 11. Fused QK-Norm (Weightless, Q *= qk_scale_factor) + HF RoPE + GPU FP16 KV Write

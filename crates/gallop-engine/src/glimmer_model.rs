@@ -7,7 +7,7 @@
 //! - 4 `CenteredRMSNorm` (`1.0 + w`) per layer (pre eps=1e-5, post eps=1e-8) + standard final `RMSNorm` (`w`, eps=1e-5)
 //! - Weightless `qk_norm` (eps=1e-5), `Q *= qk_scale_factor (3.87)`, HF half-split RoPE, `sigmoid(gate) * attn_out`
 //! - `fractional_q4` (gs=256, IEEE FP16 scales/offsets) with 128-bit dual-row / fused4 / fused2_silu GEMV for `B=1`
-//!   and hardware `simdgroup_matrix` MMA (`32x64` / `64x64`) for batched prefill & DFlash-2 verification
+//!   and hardware `simdgroup_matrix` MMA (`32x64` / `64x64`) for prefill. Verification uses decode-order reductions.
 //! - Hybrid FP16 KV cache (4096-slot ring buffer for 39 local SWA layers = 163 MB; linear FP16 for 13 global layers)
 //! - GPU-side KV write (zero CPU memcpy), 2-CB pipelining, 2-pass zero-copy GPU Argmax, and DFlash-2 tap hooks!
 
@@ -17,7 +17,7 @@ use gallop_metal::glimmer_kernels::{
     encode_glimmer_argmax_2pass, encode_glimmer_dynamic_quant, encode_glimmer_embed,
     encode_glimmer_gqa_decode_f16, encode_glimmer_gqa_prefill_f16,
     encode_glimmer_logit_softcapping, encode_glimmer_matmul_frac_q4,
-    encode_glimmer_matmul_frac_q4_fused2_silu, encode_glimmer_matmul_frac_q4_fused4,
+    encode_glimmer_decode_silu_rows, encode_glimmer_matmul_frac_q4_fused4,
     encode_glimmer_matmul_frac_q4_mma16x16_fused2_silu,
     encode_glimmer_matmul_frac_q4_mma16x32_fused4, encode_glimmer_matmul_frac_q4_u4_2row,
     encode_glimmer_post_norm_add, encode_glimmer_post_norm_add_pre_norm_quant,
@@ -426,7 +426,7 @@ impl GlimmerMetalModel {
     }
 
     /// Encode one Transformer layer for `seq_len` tokens starting at `start_pos`.
-    fn encode_layer(
+    fn encode_layer<const VERIFY: bool>(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         lw: &GlimmerLayerWeights,
@@ -472,8 +472,23 @@ impl GlimmerMetalModel {
             do_quant,
         );
 
-        // 2. Q / K / V / Gate projections
-        if seq_len == 1 {
+        // Verification must reproduce the decode reductions, including rounding before
+        // dynamic quantization. MMA prefill uses a different accumulation order.
+        let project = if VERIFY {
+            encode_glimmer_matmul_frac_q4_u4_2row
+        } else {
+            encode_glimmer_matmul_frac_q4
+        };
+        if VERIFY && seq_len > 1 {
+            for (w, dst, width) in [
+                (lw.q_proj, q_buf, qd),
+                (lw.k_proj, k_buf, kvd),
+                (lw.v_proj, v_buf, kvd),
+                (lw.gate_proj, gate_buf, qd),
+            ] {
+                project(&self.ctx, enc, normed_buf, self.q4buf(w), dst, h, width, seq_u32);
+            }
+        } else if seq_len == 1 {
             encode_glimmer_matmul_frac_q4_fused4(
                 &self.ctx,
                 enc,
@@ -550,24 +565,28 @@ impl GlimmerMetalModel {
         } else {
             0
         };
-        if seq_len == 1 {
-            encode_glimmer_gqa_decode_f16(
-                &self.ctx,
-                enc,
-                q_buf,
-                k_cache_buf,
-                v_cache_buf,
-                attn_out_buf,
-                GlimmerBuf { buf: &self.scratch.attn_partial_out, offset: 0 },
-                GlimmerBuf { buf: &self.scratch.attn_partial_ml, offset: 0 },
-                (start_pos + 1) as u32,
-                window,
-                n_heads,
-                n_kv,
-                attn_scale,
-                kv_layer.ring_mask,
-                16,
-            );
+        if VERIFY || seq_len == 1 {
+            // A row may cross a split-K threshold inside the same block.
+            for row in 0..seq_len {
+                let offset = row * qd as usize * 4;
+                encode_glimmer_gqa_decode_f16(
+                    &self.ctx,
+                    enc,
+                    GlimmerBuf { offset, ..q_buf },
+                    k_cache_buf,
+                    v_cache_buf,
+                    GlimmerBuf { offset, ..attn_out_buf },
+                    GlimmerBuf { buf: &self.scratch.attn_partial_out, offset: 0 },
+                    GlimmerBuf { buf: &self.scratch.attn_partial_ml, offset: 0 },
+                    (start_pos + row + 1) as u32,
+                    window,
+                    n_heads,
+                    n_kv,
+                    attn_scale,
+                    kv_layer.ring_mask,
+                    16,
+                );
+            }
         } else {
             encode_glimmer_gqa_prefill_f16(
                 &self.ctx,
@@ -594,7 +613,7 @@ impl GlimmerMetalModel {
         );
 
         // 6. Output projection o_proj
-        encode_glimmer_matmul_frac_q4(
+        project(
             &self.ctx, enc, attn_out_buf, self.q4buf(lw.o_proj), sub_out_buf, qd, h, seq_u32,
         );
 
@@ -616,8 +635,8 @@ impl GlimmerMetalModel {
         );
 
         // 8. MLP: SwiGLU(gate_proj, up_proj) -> optional INT8 quant -> down_proj
-        if seq_len == 1 {
-            encode_glimmer_matmul_frac_q4_fused2_silu(
+        if VERIFY || seq_len == 1 {
+            encode_glimmer_decode_silu_rows(
                 &self.ctx,
                 enc,
                 normed_buf,
@@ -626,12 +645,13 @@ impl GlimmerMetalModel {
                 mlp_mid_buf,
                 h,
                 inter,
+                seq_u32,
             );
             if do_quant {
-                encode_glimmer_dynamic_quant(&self.ctx, enc, mlp_mid_buf, mlp_mid_buf, inter, 1);
+                encode_glimmer_dynamic_quant(&self.ctx, enc, mlp_mid_buf, mlp_mid_buf, inter, seq_u32);
             }
             encode_glimmer_matmul_frac_q4_u4_2row(
-                &self.ctx, enc, mlp_mid_buf, self.q4buf(lw.mlp_down), sub_out_buf, inter, h, 1,
+                &self.ctx, enc, mlp_mid_buf, self.q4buf(lw.mlp_down), sub_out_buf, inter, h, seq_u32,
             );
         } else if seq_len <= 16 {
             encode_glimmer_matmul_frac_q4_mma16x16_fused2_silu(
@@ -685,7 +705,7 @@ impl GlimmerMetalModel {
         );
     }
 
-    fn encode_lm_head(
+    fn encode_lm_head<const VERIFY: bool>(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         hidden_row_offset: usize,
@@ -719,9 +739,9 @@ impl GlimmerMetalModel {
             self.use_int8_act_quant,
         );
 
-        if num_logits_rows == 1 {
+        if VERIFY || num_logits_rows == 1 {
             encode_glimmer_matmul_frac_q4_u4_2row(
-                &self.ctx, enc, normed_out, self.q4buf(self.lm_head), logits_buf, h, vocab, 1,
+                &self.ctx, enc, normed_out, self.q4buf(self.lm_head), logits_buf, h, vocab, n_rows,
             );
         } else {
             encode_glimmer_matmul_frac_q4(
@@ -789,15 +809,15 @@ impl GlimmerMetalModel {
                         true,
                     );
                     for lw in &self.layers[..split] {
-                        self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                     }
                 },
                 |enc| {
                     for lw in &self.layers[split..] {
-                        self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                     }
                     // tanh(x * mult / cap) is strictly monotonic (mult > 0, cap > 0), so argmax is identical!
-                    self.encode_lm_head(enc, 0, 1, false, true);
+                    self.encode_lm_head::<false>(enc, 0, 1, false, true);
                 },
             );
         } else {
@@ -814,9 +834,9 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers {
-                    self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                    self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                 }
-                self.encode_lm_head(enc, 0, 1, false, true);
+                self.encode_lm_head::<false>(enc, 0, 1, false, true);
             });
         }
 
@@ -863,14 +883,14 @@ impl GlimmerMetalModel {
                         true,
                     );
                     for lw in &self.layers[..split] {
-                        self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                     }
                 },
                 |enc| {
                     for lw in &self.layers[split..] {
-                        self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                     }
-                    self.encode_lm_head(enc, 0, 1, true, false);
+                    self.encode_lm_head::<false>(enc, 0, 1, true, false);
                 },
             );
         } else {
@@ -887,9 +907,9 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers {
-                    self.encode_layer(enc, lw, start_pos, 1, capture_taps);
+                    self.encode_layer::<false>(enc, lw, start_pos, 1, capture_taps);
                 }
-                self.encode_lm_head(enc, 0, 1, true, false);
+                self.encode_lm_head::<false>(enc, 0, 1, true, false);
             });
         }
 
@@ -900,9 +920,8 @@ impl GlimmerMetalModel {
     }
 
     /// Batched forward for speculative verification (`tokens.len() <= 32`, e.g. DFlash-2 `B=16`).
-    /// Runs ALL `tokens` in ONE single dense MMA pass (reading 14.3 GB weights ONCE!),
-    /// captures DFlash-2 target hidden states in `scratch.tap_hidden`, and returns either
-    /// GPU argmax token IDs for every position (when `greedy_only == true`) or full softcapped logits.
+    /// Returns one GPU argmax per position using decode-order reductions. When
+    /// requested, tap rows remain available for injection after accepting a prefix.
     pub fn forward_batch_verify_greedy(
         &mut self,
         tokens: &[u32],
@@ -946,14 +965,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head(enc, 0, n, false, true);
+                self.encode_lm_head::<true>(enc, 0, n, false, true);
             },
         );
 
@@ -1014,14 +1033,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head(enc, 0, n, true, false);
+                self.encode_lm_head::<true>(enc, 0, n, true, false);
             },
         );
 
@@ -1085,14 +1104,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer(enc, lw, start_pos, n, capture_taps);
+                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head(enc, 0, n, true, false);
+                self.encode_lm_head::<true>(enc, 0, n, true, false);
                 encode_glimmer_verify_softmax_stats(
                     &self.ctx,
                     enc,
@@ -1235,15 +1254,15 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer(enc, lw, start_pos, chunk_len, need_taps);
+                    self.encode_layer::<false>(enc, lw, start_pos, chunk_len, need_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer(enc, lw, start_pos, chunk_len, need_taps);
+                    self.encode_layer::<false>(enc, lw, start_pos, chunk_len, need_taps);
                 }
                 if is_last_chunk {
-                    self.encode_lm_head(enc, chunk_len - 1, 1, true, false);
+                    self.encode_lm_head::<false>(enc, chunk_len - 1, 1, true, false);
                 }
             },
         );
@@ -1491,19 +1510,19 @@ impl GlimmerMetalModel {
                         true,
                     );
                     for lw in &self.layers[..split] {
-                        self.encode_layer(enc, lw, start_pos, chunk_len, want_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, chunk_len, want_taps);
                     }
                 },
                 |enc| {
                     for lw in &self.layers[split..] {
-                        self.encode_layer(enc, lw, start_pos, chunk_len, want_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, chunk_len, want_taps);
                     }
                     match mode {
                         LogitsMode::LastTokenOnly if is_last_chunk => {
-                            self.encode_lm_head(enc, chunk_len - 1, 1, true, false);
+                            self.encode_lm_head::<false>(enc, chunk_len - 1, 1, true, false);
                         }
                         LogitsMode::All => {
-                            self.encode_lm_head(enc, 0, chunk_len, true, false);
+                            self.encode_lm_head::<false>(enc, 0, chunk_len, true, false);
                         }
                         _ => {}
                     }
@@ -1602,15 +1621,15 @@ impl GlimmerMetalModel {
                         true,
                     );
                     for lw in &self.layers[..split] {
-                        self.encode_layer(enc, lw, start_pos, chunk_len, need_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, chunk_len, need_taps);
                     }
                 },
                 |enc| {
                     for lw in &self.layers[split..] {
-                        self.encode_layer(enc, lw, start_pos, chunk_len, need_taps);
+                        self.encode_layer::<false>(enc, lw, start_pos, chunk_len, need_taps);
                     }
                     if is_last_chunk {
-                        self.encode_lm_head(enc, chunk_len - 1, 1, true, false);
+                        self.encode_lm_head::<false>(enc, chunk_len - 1, 1, true, false);
                     }
                 },
             );

@@ -6,7 +6,8 @@
 
 use anyhow::Result;
 use clap::Parser;
-use gallop_engine::{GlimmerMetalModel, LogitsMode};
+use gallop_engine::{DflashBudget, GlimmerMetalModel, LogitsMode, sample_temperature_fast};
+use rand::SeedableRng;
 use gallop_metal::MetalContext;
 use gallop_weights::GlimmerModelFiles;
 use std::path::PathBuf;
@@ -200,7 +201,7 @@ fn main() -> Result<()> {
 
         let tc = &model.files.config.text_config;
         let run_dflash_mode = |label: &str,
-                               fixed_verify_len: usize, // 0 = adaptive (8 vs 16) + single-CB inject+draft!
+                               fixed_verify_len: usize, // 0 = adaptive verification budget
                                p_ids: &[u32],
                                ref_greedy: &[u32],
                                max_toks: usize,
@@ -222,32 +223,41 @@ fn main() -> Result<()> {
             let mut total_steps = 0usize;
             let mut draft_inj_ms_acc = 0.0f64;
             let mut verify_ms_acc = 0.0f64;
-            let mut n_b8 = 0usize;
-            let mut n_b16 = 0usize;
+            let mut singles = 0usize;
+            let mut budget = DflashBudget::default();
             let mut pending_inject: Option<(usize, usize)> = None;
-            let mut ema_t8 = (v8_ms as f32) + 30.0;
-            let mut ema_t16 = (v16_ms as f32) + 30.0;
+
 
             let t_spec = Instant::now();
             while spec_tokens.len() < max_toks {
                 let start_pos = model.seq_pos();
-                let t_cyc = Instant::now();
-                let td = Instant::now();
+                let limit = if fixed_verify_len > 0 {
+                    fixed_verify_len
+                } else {
+                    budget.limit(max_toks - spec_tokens.len())
+                };
                 let (inj_pos, inj_n) = pending_inject.take().unwrap_or((start_pos, 0));
+                if limit == 0 {
+                    dflash.inject_from_target_taps(model, inj_pos, inj_n)?;
+                    let t = Instant::now();
+                    next_tok = model.forward_decode_argmax_gpu(next_tok, true)?;
+                    budget.record_decode(t.elapsed().as_secs_f32() * 1000.0);
+                    dflash.inject_from_target_taps(model, start_pos, 1)?;
+                    spec_tokens.push(next_tok);
+                    singles += 1;
+                    continue;
+                }
+                let td = Instant::now();
                 let (all_drafts, slot_probs) = dflash.inject_and_draft_greedy_with_conf(
                     model, inj_pos, inj_n, next_tok, start_pos,
                 )?;
                 draft_inj_ms_acc += td.elapsed().as_secs_f64() * 1000.0;
 
                 let vlen = if fixed_verify_len > 0 {
-                    fixed_verify_len.min(all_drafts.len())
+                    fixed_verify_len
                 } else {
-                    gallop_engine::glimmer_dflash2::choose_dflash2_verify_len(
-                        &slot_probs, ema_t8, ema_t16,
-                    )
-                    .min(all_drafts.len())
-                };
-                if vlen <= 7 { n_b8 += 1; } else { n_b16 += 1; }
+                    budget.greedy_limit(max_toks - spec_tokens.len(), slot_probs.first().copied().unwrap_or_default())
+                }.min(all_drafts.len());
                 let drafts = &all_drafts[..vlen];
 
                 let mut verify_in = Vec::with_capacity(1 + drafts.len());
@@ -258,14 +268,11 @@ fn main() -> Result<()> {
                 let target_argmax = model.forward_batch_verify_greedy(&verify_in, true)?;
                 verify_ms_acc += tv.elapsed().as_secs_f64() * 1000.0;
 
-                let cyc_ms = t_cyc.elapsed().as_secs_f32() * 1000.0;
-                if vlen <= 7 { ema_t8 = ema_t8 * 0.8 + cyc_ms * 0.2; }
-                else { ema_t16 = ema_t16 * 0.8 + cyc_ms * 0.2; }
-
                 let mut accepted = 0usize;
                 while accepted < drafts.len() && target_argmax[accepted] == drafts[accepted] {
                     accepted += 1;
                 }
+                budget.record_block(vlen, accepted, td.elapsed().as_secs_f32() * 1000.0);
                 if verbose && total_steps < 5 {
                     println!(
                         "  [step {total_steps}] B={} acc={accepted}/{vlen} | p0={:.2} | draft={:?} | tgt={:?}",
@@ -298,13 +305,14 @@ fn main() -> Result<()> {
             let spec_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
             let spec_n = spec_tokens.len().saturating_sub(1).max(1);
             let spec_tps = spec_n as f64 / (spec_ms / 1000.0);
-            let matches = if ref_greedy.is_empty() {
-                0
-            } else {
-                ref_greedy.iter().zip(spec_tokens.iter()).filter(|(a, b)| a == b).count()
-            };
+            let matches = ref_greedy.iter().zip(&spec_tokens).take_while(|(a,b)| a == b).count();
+            anyhow::ensure!(
+                spec_tokens == ref_greedy,
+                "{label}: greedy mismatch at output {} (reference {:?}, verified {:?})",
+                matches + 1, ref_greedy.get(matches), spec_tokens.get(matches)
+            );
             println!(
-                "[DFLASH-2 {label}] {:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} (B8={n_b8}/B16={n_b16}) | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms | match={}/{}",
+                "[DFLASH-2 {label}] {:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} + {singles} single steps | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms | match={}/{}",
                 spec_tps,
                 spec_tps / dec_tps.max(0.01),
                 total_accepted as f64 / total_steps.max(1) as f64,
@@ -321,15 +329,22 @@ fn main() -> Result<()> {
         let softcap = tc.final_logit_softcapping;
         run_dflash_mode("REASON B=16 fixed  ", 15, &prompt_ids, &greedy, args.max_tokens, false, &mut model, &mut dflash)?;
         run_dflash_mode("REASON B=8  fixed  ",  7, &prompt_ids, &greedy, args.max_tokens, false, &mut model, &mut dflash)?;
-        run_dflash_mode("REASON ADAPT(8/16) ",  0, &prompt_ids, &greedy, args.max_tokens, true,  &mut model, &mut dflash)?;
+        run_dflash_mode("REASON ADAPT(1–8) ",  0, &prompt_ids, &greedy, args.max_tokens, true,  &mut model, &mut dflash)?;
 
         // Also test Rust code completion prompt (higher predictability!)
         let code_prompt = "<|begin_of_text|><|start|>system<|message|>You are a coding assistant.<|eot|><|start|>user<|message|>Write only the Rust code for iterative Fibonacci and binary search.<|eot|><|start|>assistant to=user<|message|>```rust\npub fn fib(n: u64) -> u64 {\n";
         if let Some(ref tok) = tokenizer {
             let code_ids: Vec<u32> = tok.encode(code_prompt, false).unwrap().get_ids().to_vec();
-            run_dflash_mode("CODE   B=16 fixed  ", 15, &code_ids, &[], 128, false, &mut model, &mut dflash)?;
-            run_dflash_mode("CODE   B=8  fixed  ",  7, &code_ids, &[], 128, false, &mut model, &mut dflash)?;
-            run_dflash_mode("CODE   ADAPT(8/16) ",  0, &code_ids, &[], 128, true,  &mut model, &mut dflash)?;
+            // Use a real decode reference for the code workload as well.
+            model.reset_cache();
+            let first = model.forward(&code_ids, LogitsMode::LastTokenOnly)?;
+            let mut code_ref = vec![argmax(&first).0];
+            for i in 1..128 {
+                code_ref.push(model.forward_decode_argmax_gpu(code_ref[i - 1], false)?);
+            }
+            run_dflash_mode("CODE   B=16 fixed  ", 15, &code_ids, &code_ref, 128, false, &mut model, &mut dflash)?;
+            run_dflash_mode("CODE   B=8  fixed  ",  7, &code_ids, &code_ref, 128, false, &mut model, &mut dflash)?;
+            run_dflash_mode("CODE   ADAPT(1–8) ",  0, &code_ids, &code_ref, 128, true,  &mut model, &mut dflash)?;
 
             // Sampled T=0.6 zero-copy GPU rejection sampling (Pi Agent default!)
             let zh_prompt = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.<|eot|><|start|>user<|message|>请详细分析在 Apple M2 Max 芯片上优化 30B 稠密 INT4 模型推理速度的瓶颈，并给出可落地的工程方案。<|eot|><|start|>assistant";
@@ -349,23 +364,30 @@ fn main() -> Result<()> {
                 let mut total_draft = 0usize;
                 let mut draft_ms = 0.0f64;
                 let mut verify_ms = 0.0f64;
-                let mut n_b8 = 0usize;
-                let mut n_b16 = 0usize;
+                let mut singles = 0usize;
+                let mut budget = DflashBudget::default();
                 let mut pending_inject: Option<(usize, usize)> = None;
-                let mut ema_t8 = (v8_ms as f32) + 33.0;
-                let mut ema_t16 = (v16_ms as f32) + 33.0;
+                let mut single_rng = rand::rngs::StdRng::seed_from_u64(rng);
                 let t0 = Instant::now();
                 while out_toks.len() < max_toks {
                     let start_pos = model.seq_pos();
                     let (inj_pos, inj_n) = pending_inject.take().unwrap_or((start_pos, 0));
+                    let limit = budget.limit(max_toks - out_toks.len());
+                    if limit == 0 {
+                        dflash.inject_from_target_taps(model, inj_pos, inj_n)?;
+                        let t = Instant::now();
+                        let logits = model.forward_decode_logits_slice(next_tok, true)?;
+                        next_tok = sample_temperature_fast(logits, temp, &mut single_rng);
+                        budget.record_decode(t.elapsed().as_secs_f32() * 1000.0);
+                        dflash.inject_from_target_taps(model, start_pos, 1)?;
+                        out_toks.push(next_tok);
+                        singles += 1;
+                        continue;
+                    }
                     let td = Instant::now();
                     let sd = dflash.inject_and_draft_sampled(model, inj_pos, inj_n, next_tok, start_pos, temp, &mut rng)?;
                     draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-                    let slot_q: Vec<f32> = sd.tokens.iter().enumerate().map(|(i, &tok)| {
-                        sd.cand_ids[i].iter().zip(sd.q_probs[i].iter()).find(|&(&cid, _)| cid == tok).map(|(_, &qp)| qp).unwrap_or(0.0)
-                    }).collect();
-                    let vlen = gallop_engine::glimmer_dflash2::choose_dflash2_verify_len(&slot_q, ema_t8, ema_t16).min(sd.tokens.len());
-                    if vlen <= 7 { n_b8 += 1; } else { n_b16 += 1; }
+                    let vlen = limit.min(sd.tokens.len());
                     let mut verify_in = Vec::with_capacity(1 + vlen);
                     verify_in.push(next_tok);
                     verify_in.extend_from_slice(&sd.tokens[..vlen]);
@@ -374,8 +396,7 @@ fn main() -> Result<()> {
                         &verify_in, true, temp, &sd.cand_ids[..vlen], &sd.q_probs[..vlen], &mut rng,
                     )?;
                     verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-                    let cyc = (td.elapsed() + tv.elapsed()).as_secs_f32() * 1000.0;
-                    if vlen <= 7 { ema_t8 = ema_t8 * 0.8 + cyc * 0.2; } else { ema_t16 = ema_t16 * 0.8 + cyc * 0.2; }
+                    budget.record_block(vlen, acc, td.elapsed().as_secs_f32() * 1000.0);
                     let n_comm = acc + 1;
                     model.truncate_cache(start_pos + n_comm);
                     pending_inject = Some((start_pos, n_comm));
@@ -392,7 +413,7 @@ fn main() -> Result<()> {
                 let n = out_toks.len().saturating_sub(1).max(1);
                 let tps = n as f64 / dt;
                 println!(
-                    "[DFLASH-2 {label}] {tps:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} (B8={n_b8}/B16={n_b16}) | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms | u={:.2} d={:.2}",
+                    "[DFLASH-2 {label}] {tps:.2} tok/s ({:.2}x vs B=1) | steps={total_steps} + {singles} single steps | mean_acc={:.2} ({:.1}%) | inj+draft={:.1}ms verify={:.1}ms | u={:.2} d={:.2}",
                     tps / dec_tps.max(0.01),
                     total_acc as f64 / total_steps.max(1) as f64,
                     100.0 * total_acc as f64 / total_draft.max(1) as f64,

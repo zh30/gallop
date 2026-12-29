@@ -12,7 +12,7 @@ use crate::glimmer_cache::{compute_glimmer_model_fingerprint, GlimmerFullPrefixS
 use crate::glimmer_chat_protocol::{
     render_glimmer_prompt, GlimmerStreamParser, GLIMMER_EOS_ID, GLIMMER_EOT_ID,
 };
-use crate::glimmer_dflash2::{choose_dflash2_verify_len, GlimmerDflash2Engine};
+use crate::glimmer_dflash2::{DflashBudget, GlimmerDflash2Engine};
 use crate::glimmer_model::{GlimmerMetalModel, GLIMMER_PREFILL_CHUNK};
 use crate::qwen4_chat_protocol::{render_qwen4_prompt, Qwen4StreamParser};
 use crate::qwen4_model::{
@@ -3079,15 +3079,10 @@ impl GallopRuntime {
             let mut parser = GlimmerStreamParser::new();
             let mut emitted_tool_call = false;
 
-            let mut dflash_zero_streak: usize = 0;
-            let mut dflash_slow_streak: usize = 0;
-            let mut dflash_cooldown: usize = 0;
+            let mut budget = DflashBudget::default();
             let mut suffix_zero_streak: usize = 0;
             let mut suffix_cooldown: usize = 0;
             let mut pending_inject: Option<(usize, usize)> = None;
-            let mut ema_b1_ms: f32 = 53.0;
-            let mut ema_t8_ms: f32 = 160.0;
-            let mut ema_t16_ms: f32 = 220.0;
             let t_prefill = Instant::now();
             let mut logits = Vec::with_capacity(vocab_sz);
             let mut cur_pos = cached_tokens;
@@ -3239,7 +3234,8 @@ impl GallopRuntime {
                     break;
                 }
 
-                let room_ok = max_new.saturating_sub(completion_tokens) >= 4
+                let remaining = max_new.saturating_sub(completion_tokens);
+                let room_ok = remaining >= 4
                     && g.glimmer_model
                         .as_ref()
                         .map(|m| m.seq_pos() + 16 <= max_ctx)
@@ -3252,13 +3248,13 @@ impl GallopRuntime {
                 {
                     let min_ng = if temperature <= 1e-5 { 4 } else { 5 };
                     let hist = &g.live_seq_tokens[..g.live_seq_tokens.len() - 1];
-                    propose_suffix_draft_min_ngram(hist, next_tok, min_ng, 7)
+                    propose_suffix_draft_min_ngram(hist, next_tok, min_ng, 7.min(remaining - 1))
                 } else {
                     None
                 };
 
-                // Tier 2: Lossless DFlash-2 parallel block drafting + single-pass B=8/B=16 verify
-                let can_dflash = use_dflash && dflash_cooldown == 0 && room_ok;
+                let draft_limit = budget.limit(remaining);
+                let can_dflash = use_dflash && draft_limit > 0 && room_ok;
 
                 if let Some(sp) = suffix_proposal {
                     let vlen = sp.draft_tokens.len();
@@ -3347,10 +3343,11 @@ impl GallopRuntime {
                             let df = g.glimmer_dflash.model.as_mut().context("DFlash-2 not loaded")?;
                             let start_pos = m.seq_pos();
                             let (inj_pos, inj_n) = pending_inject.take().unwrap_or((start_pos, 0));
-                            let (all_drafts, slot_probs) = df.inject_and_draft_greedy_with_conf(
+                            let (all_drafts, confidence) = df.inject_and_draft_greedy_with_conf(
                                 m, inj_pos, inj_n, next_tok, start_pos,
                             )?;
-                            let vlen = choose_dflash2_verify_len(&slot_probs, ema_t8_ms, ema_t16_ms)
+                            let vlen = budget
+                                .greedy_limit(remaining, confidence.first().copied().unwrap_or_default())
                                 .min(all_drafts.len());
                             let verify_drafts = all_drafts[..vlen].to_vec();
                             let mut verify_in = Vec::with_capacity(1 + verify_drafts.len());
@@ -3382,21 +3379,7 @@ impl GallopRuntime {
                                 temperature,
                                 &mut dflash_rng,
                             )?;
-                            let slot_q: Vec<f32> = sampled_draft
-                                .tokens
-                                .iter()
-                                .enumerate()
-                                .map(|(i, &tok)| {
-                                    sampled_draft.cand_ids[i]
-                                        .iter()
-                                        .zip(sampled_draft.q_probs[i].iter())
-                                        .find(|&(&cid, _)| cid == tok)
-                                        .map(|(_, &qp)| qp)
-                                        .unwrap_or(0.0)
-                                })
-                                .collect();
-                            let vlen = choose_dflash2_verify_len(&slot_q, ema_t8_ms, ema_t16_ms)
-                                .min(sampled_draft.tokens.len());
+                            let vlen = draft_limit.min(sampled_draft.tokens.len());
                             let mut verify_in = Vec::with_capacity(1 + vlen);
                             verify_in.push(next_tok);
                             verify_in.extend_from_slice(&sampled_draft.tokens[..vlen]);
@@ -3413,11 +3396,7 @@ impl GallopRuntime {
                         (sampled_tokens, accepted, bonus_tok, start_pos)
                     };
                     let cycle_ms = t_cycle.elapsed().as_secs_f32() * 1000.0;
-                    if verify_drafts.len() <= 7 {
-                        ema_t8_ms = ema_t8_ms * 0.8 + cycle_ms * 0.2;
-                    } else {
-                        ema_t16_ms = ema_t16_ms * 0.8 + cycle_ms * 0.2;
-                    }
+                    budget.record_block(verify_drafts.len(), accepted, cycle_ms);
                     let n_committed = accepted + 1;
 
                     // Truncate target KV to exact accepted count and DEFER tap inject to fuse with next draft CB!
@@ -3429,26 +3408,6 @@ impl GallopRuntime {
                     g.glimmer_dflash.total_steps += 1;
                     g.glimmer_dflash.total_drafted += verify_drafts.len() as u64;
                     g.glimmer_dflash.total_accepted += accepted as u64;
-
-                    // Throughput-optimal fallback gate: pause DFlash-2 for 8 tokens if below 92% of pure B=1
-                    // for 4 consecutive steps OR after 3 consecutive 0-accept steps!
-                    let step_tps = (n_committed as f32) * 1000.0 / cycle_ms.max(1.0);
-                    let b1_tps = 1000.0 / ema_b1_ms.max(1.0);
-                    if step_tps < 0.92 * b1_tps {
-                        dflash_slow_streak += 1;
-                    } else {
-                        dflash_slow_streak = 0;
-                    }
-                    if accepted == 0 {
-                        dflash_zero_streak += 1;
-                    } else {
-                        dflash_zero_streak = 0;
-                    }
-                    if dflash_zero_streak >= 3 || dflash_slow_streak >= 4 {
-                        dflash_cooldown = 8;
-                        dflash_zero_streak = 0;
-                        dflash_slow_streak = 0;
-                    }
 
                     let mut stopped = false;
                     for &d_tok in &verify_drafts[..accepted] {
@@ -3475,9 +3434,6 @@ impl GallopRuntime {
                     next_tok = bonus_tok;
                 } else {
                     suffix_cooldown = suffix_cooldown.saturating_sub(1);
-                    if use_dflash {
-                        dflash_cooldown = dflash_cooldown.saturating_sub(1);
-                    }
                     next_tok = {
                         let m = g.glimmer_model.as_mut().context("Glimmer model not loaded")?;
                         if let Some((inj_pos, inj_n)) = pending_inject.take() {
@@ -3496,9 +3452,7 @@ impl GallopRuntime {
                             sample_temperature_fast(&logits_slice[..vocab_sz], temperature, &mut rng)
                         };
                         let b1_ms = t_b1.elapsed().as_secs_f32() * 1000.0;
-                        if b1_ms > 1.0 && b1_ms < 500.0 {
-                            ema_b1_ms = ema_b1_ms * 0.8 + b1_ms * 0.2;
-                        }
+                        budget.record_decode(b1_ms);
                         if use_dflash {
                             if let Some(df) = g.glimmer_dflash.model.as_mut() {
                                 df.inject_from_target_taps(m, start_pos, 1)?;

@@ -276,7 +276,8 @@ pub fn encode_glimmer_matmul_frac_q4_u4_2row(
     out_dim: u32,
     seq_len: u32,
 ) {
-    if in_dim % 512 == 0 && (w.packed.offset & 7) == 0 {
+    // The fast path consumes complete groups of four output rows.
+    if in_dim % 512 == 0 && out_dim % 4 == 0 && (w.packed.offset & 7) == 0 {
         let pso = ctx.pipeline("glimmer_matmul_frac_q4_qmv_fast_f32");
         enc.setComputePipelineState(&pso);
         bind(enc, x, 0);
@@ -391,7 +392,23 @@ pub fn encode_glimmer_matmul_frac_q4_fused2_silu(
     in_dim: u32,
     inter_dim: u32,
 ) {
-    if in_dim % 512 == 0 && ((w_gate.packed.offset | w_up.packed.offset) & 7) == 0 {
+    encode_glimmer_decode_silu_rows(ctx, enc, x, w_gate, w_up, y, in_dim, inter_dim, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_glimmer_decode_silu_rows(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    x: GlimmerBuf<'_>,
+    w_gate: FracQ4Weight<'_>,
+    w_up: FracQ4Weight<'_>,
+    y: GlimmerBuf<'_>,
+    in_dim: u32,
+    inter_dim: u32,
+    rows: u32,
+) {
+    // Each SIMD group reads two complete channels across gate and up.
+    if in_dim % 512 == 0 && inter_dim % 2 == 0 && ((w_gate.packed.offset | w_up.packed.offset) & 7) == 0 {
         let pso = ctx.pipeline("glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32");
         enc.setComputePipelineState(&pso);
         bind(enc, x, 0);
@@ -405,7 +422,7 @@ pub fn encode_glimmer_matmul_frac_q4_fused2_silu(
         set_u32(enc, in_dim, 8);
         set_u32(enc, inter_dim, 9);
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            grid((inter_dim as usize).div_ceil(4), 1, 1),
+            grid((inter_dim as usize).div_ceil(4), rows as usize, 1),
             grid(64, 1, 1),
         );
         return;
@@ -425,7 +442,7 @@ pub fn encode_glimmer_matmul_frac_q4_fused2_silu(
     set_u32(enc, rg, 10);
     set_u32(enc, ru, 11);
     enc.dispatchThreadgroups_threadsPerThreadgroup(
-        grid((inter_dim as usize).div_ceil(8), 1, 1),
+        grid((inter_dim as usize).div_ceil(8), rows as usize, 1),
         grid(64, 1, 1),
     );
 }
@@ -652,7 +669,13 @@ pub fn encode_glimmer_matmul_frac_q4_mma64x64(
     out_dim: u32,
     seq_len: u32,
 ) {
-    let pso = ctx.pipeline("glimmer_matmul_frac_q4_mma64x64_f32");
+    let full = seq_len % 64 == 0 && out_dim % 64 == 0 && in_dim % 256 == 0
+        && w.packed.offset % 8 == 0;
+    let pso = ctx.pipeline(if full {
+        "glimmer_matmul_frac_q4_mma64x64_full_f32"
+    } else {
+        "glimmer_matmul_frac_q4_mma64x64_f32"
+    });
     enc.setComputePipelineState(&pso);
     bind(enc, x, 0);
     let bit_shift = bind_u32_aligned(enc, w.packed, 1);
@@ -1345,6 +1368,37 @@ mod tests {
             offsets[i * 2..i * 2 + 2].copy_from_slice(&off);
         }
         (packed, scales, offsets)
+    }
+
+    #[test]
+    fn glimmer_full_tile_matches_masked_tile() {
+        let ctx = Arc::new(MetalContext::new().expect("metal"));
+        let (packed, scales, offsets) = make_frac_q4_fixture(128, 1536, 7);
+        let packed = ctx.alloc_from_slice(&packed).unwrap();
+        let scales = ctx.alloc_from_slice(&scales).unwrap();
+        let offsets = ctx.alloc_from_slice(&offsets).unwrap();
+        let weight = FracQ4Weight {
+            packed: GlimmerBuf { buf: &packed, offset: 0 },
+            scale: GlimmerBuf { buf: &scales, offset: 0 },
+            offset: GlimmerBuf { buf: &offsets, offset: 0 },
+        };
+        let input: Vec<f32> = (0..65 * 1536).map(|i| (i % 53) as f32 / 17.0 - 1.5).collect();
+        let x = ctx.alloc_from_slice(&input).unwrap();
+        let run = |rows: u32| {
+            let y = ctx.alloc_buffer(rows as usize * 128 * 4).unwrap();
+            KernelDispatcher::new(&ctx).run_sync(|enc| {
+                encode_glimmer_matmul_frac_q4_mma64x64(
+                    &ctx, enc, GlimmerBuf { buf: &x, offset: 0 }, weight,
+                    GlimmerBuf { buf: &y, offset: 0 }, 1536, 128, rows,
+                );
+            });
+            y
+        };
+        // Appending a row forces the generic kernel without changing rows 0..64.
+        let full = run(64);
+        let masked = run(65);
+        assert!(full.as_slice::<f32>().iter().all(|x| x.is_finite()));
+        assert_eq!(full.as_slice::<u32>(), &masked.as_slice::<u32>()[..64 * 128]);
     }
 
     #[test]

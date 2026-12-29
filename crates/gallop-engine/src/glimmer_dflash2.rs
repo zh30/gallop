@@ -81,6 +81,71 @@ struct DFlash2Scratch {
     selector_gate: MetalBuffer,  // [15, 256] f32
 }
 
+/// Per-request verification budget for the decode-order target. Each extra
+/// row now has a material cost. Decide before looking at the sampled block:
+/// selecting a prefix by the sampled IDs would condition the proposal law.
+pub struct DflashBudget {
+    drafts: usize,
+    slow_rounds: usize,
+    cooldown: usize,
+    decode_ms: f32,
+}
+
+impl Default for DflashBudget {
+    fn default() -> Self {
+        Self { drafts: 7, slow_rounds: 0, cooldown: 0, decode_ms: 53.0 }
+    }
+}
+
+impl DflashBudget {
+    /// Reserve one output for the target's correction or bonus token.
+    /// Zero means perform a normal decode step without running the drafter.
+    pub fn limit(&self, remaining: usize) -> usize {
+        if self.cooldown > 0 || remaining < 4 {
+            return 0;
+        }
+        self.drafts.min(remaining - 1)
+    }
+
+    /// Greedy drafts are deterministic. With a diffuse first slot, a rejection
+    /// wastes the rest of the block, so verify only the first candidate.
+    /// Never condition the sampled path on a proposed token.
+    pub fn greedy_limit(&self, remaining: usize, first_confidence: f32) -> usize {
+        if self.limit(remaining) == 0 {
+            return 0;
+        }
+        if first_confidence < 0.25 {
+            1
+        } else {
+            7.min(remaining - 1)
+        }
+    }
+
+    pub fn record_decode(&mut self, elapsed_ms: f32) {
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if (1.0..500.0).contains(&elapsed_ms) {
+            self.decode_ms = 0.8 * self.decode_ms + 0.2 * elapsed_ms;
+        }
+    }
+
+    pub fn record_block(&mut self, drafted: usize, accepted: usize, elapsed_ms: f32) {
+        if elapsed_ms > (accepted + 1) as f32 * self.decode_ms {
+            // Probe with a smaller block before suspending speculation.
+            self.drafts = 3;
+            self.slow_rounds += 1;
+            if self.slow_rounds >= 3 || (drafted <= 3 && self.slow_rounds >= 2) {
+                self.cooldown = 8;
+                self.slow_rounds = 0;
+            }
+        } else {
+            self.slow_rounds = 0;
+            if accepted == drafted {
+                self.drafts = 7;
+            }
+        }
+    }
+}
+
 /// Choose optimal DFlash-2 draft verification length (`7` for `B=8` vs `15` for `B=16`)
 /// by maximizing expected accepted tokens per millisecond: `E[tokens] / T_step`.
 pub fn choose_dflash2_verify_len(slot_probs: &[f32], t8_ms: f32, t16_ms: f32) -> usize {
@@ -1461,6 +1526,26 @@ mod tests {
                 "tok={tok} obs={obs_p:.4} exp={exp_p:.4}"
             );
         }
+    }
+
+    #[test]
+    fn verification_budget_respects_output_limit_and_recovers() {
+        let mut budget = DflashBudget::default();
+        assert_eq!(budget.limit(3), 0);
+        assert_eq!(budget.limit(5), 4);
+        assert_eq!(budget.greedy_limit(5, 0.1), 1);
+        assert_eq!(budget.greedy_limit(5, 0.8), 4);
+        assert_eq!(budget.limit(32), 7);
+        budget.record_block(7, 1, 270.0);
+        assert_eq!(budget.limit(32), 3);
+        budget.record_block(3, 0, 156.0);
+        for _ in 0..8 {
+            assert_eq!(budget.limit(32), 0);
+            budget.record_decode(51.0);
+        }
+        assert_eq!(budget.limit(32), 3);
+        budget.record_block(3, 3, 156.0);
+        assert_eq!(budget.limit(32), 7);
     }
 
     #[test]
