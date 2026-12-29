@@ -15,7 +15,7 @@ use crate::model::LogitsMode;
 use anyhow::{Context, Result};
 use gallop_metal::glimmer_kernels::{
     encode_glimmer_argmax_2pass, encode_glimmer_dynamic_quant, encode_glimmer_embed,
-    encode_glimmer_gqa_decode_f16, encode_glimmer_gqa_prefill_f16,
+    encode_glimmer_gqa_decode_rows_f16, encode_glimmer_gqa_prefill_f16,
     encode_glimmer_logit_softcapping, encode_glimmer_matmul_frac_q4,
     encode_glimmer_decode_silu_rows, encode_glimmer_matmul_frac_q4_fused4,
     encode_glimmer_matmul_frac_q4_mma16x16_fused2_silu,
@@ -167,8 +167,8 @@ struct GlimmerScratch {
     v: MetalBuffer,              // [max_batch, kv_dim] f32
     gate: MetalBuffer,           // [max_batch, q_dim] f32
     attn_out: MetalBuffer,       // [max_batch, q_dim] f32
-    attn_partial_out: MetalBuffer, // [16, num_heads, 8, head_dim] f32 (2.0 MiB, shared with B=1 decode)
-    attn_partial_ml: MetalBuffer,  // [16, num_heads, 8, 2] f32 (32 KiB)
+    attn_partial_out: MetalBuffer, // [16 rows, num_heads, 16 splits, head_dim] f32 (shared with B=1 decode)
+    attn_partial_ml: MetalBuffer,  // [16 rows, num_heads, 16 splits, 2] f32
     sub_out: MetalBuffer,        // [max_batch, hidden] f32
     mlp_gate: MetalBuffer,       // [max_batch, inter] f32
     mlp_up: MetalBuffer,         // [max_batch, inter] f32
@@ -566,27 +566,24 @@ impl GlimmerMetalModel {
             0
         };
         if VERIFY || seq_len == 1 {
-            // A row may cross a split-K threshold inside the same block.
-            for row in 0..seq_len {
-                let offset = row * qd as usize * 4;
-                encode_glimmer_gqa_decode_f16(
-                    &self.ctx,
-                    enc,
-                    GlimmerBuf { offset, ..q_buf },
-                    k_cache_buf,
-                    v_cache_buf,
-                    GlimmerBuf { offset, ..attn_out_buf },
-                    GlimmerBuf { buf: &self.scratch.attn_partial_out, offset: 0 },
-                    GlimmerBuf { buf: &self.scratch.attn_partial_ml, offset: 0 },
-                    (start_pos + row + 1) as u32,
-                    window,
-                    n_heads,
-                    n_kv,
-                    attn_scale,
-                    kv_layer.ring_mask,
-                    16,
-                );
-            }
+            encode_glimmer_gqa_decode_rows_f16(
+                &self.ctx,
+                enc,
+                q_buf,
+                k_cache_buf,
+                v_cache_buf,
+                attn_out_buf,
+                GlimmerBuf { buf: &self.scratch.attn_partial_out, offset: 0 },
+                GlimmerBuf { buf: &self.scratch.attn_partial_ml, offset: 0 },
+                (start_pos + 1) as u32,
+                seq_u32,
+                window,
+                n_heads,
+                n_kv,
+                attn_scale,
+                kv_layer.ring_mask,
+                16,
+            );
         } else {
             encode_glimmer_gqa_prefill_f16(
                 &self.ctx,

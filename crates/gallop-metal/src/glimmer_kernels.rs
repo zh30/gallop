@@ -266,6 +266,23 @@ pub fn encode_glimmer_matmul_frac_q4(
     }
 }
 
+/// Splits `rows` into `(first_row, row_count, tile)` dispatches for the `qmv_fast` family:
+/// full tiles of 4, then at most one tile of 2 and one single row.
+fn qmv_row_tiles(rows: u32) -> impl Iterator<Item = (u32, u32, u32)> {
+    let quads = rows & !3;
+    let pair = rows & 2;
+    [(0, quads, 4), (quads, pair, 2), (quads + pair, rows & 1, 1)]
+        .into_iter()
+        .filter(|&(_, count, _)| count > 0)
+}
+
+fn row_offset(buf: GlimmerBuf<'_>, row: u32, width: u32) -> GlimmerBuf<'_> {
+    GlimmerBuf {
+        offset: buf.offset + row as usize * width as usize * 4,
+        ..buf
+    }
+}
+
 pub fn encode_glimmer_matmul_frac_q4_u4_2row(
     ctx: &MetalContext,
     enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -277,21 +294,29 @@ pub fn encode_glimmer_matmul_frac_q4_u4_2row(
     seq_len: u32,
 ) {
     // The fast path consumes complete groups of four output rows.
-    if in_dim % 512 == 0 && out_dim % 4 == 0 && (w.packed.offset & 7) == 0 {
-        let pso = ctx.pipeline("glimmer_matmul_frac_q4_qmv_fast_f32");
-        enc.setComputePipelineState(&pso);
-        bind(enc, x, 0);
-        bind(enc, w.packed, 1);
-        bind(enc, w.scale, 2);
-        bind(enc, w.offset, 3);
-        bind(enc, y, 4);
-        set_u32(enc, in_dim, 5);
-        set_u32(enc, out_dim, 6);
-        set_u32(enc, seq_len, 7);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            grid((out_dim as usize).div_ceil(8), seq_len as usize, 1),
-            grid(64, 1, 1),
-        );
+    if in_dim.is_multiple_of(512) && out_dim.is_multiple_of(4) && (w.packed.offset & 7) == 0 {
+        for (first, rows, tile) in qmv_row_tiles(seq_len) {
+            let pso = ctx.pipeline(match tile {
+                4 => "glimmer_qmv_batch4_f32",
+                2 => "glimmer_qmv_batch2_f32",
+                _ => "glimmer_matmul_frac_q4_qmv_fast_f32",
+            });
+            enc.setComputePipelineState(&pso);
+            bind(enc, row_offset(x, first, in_dim), 0);
+            bind(enc, w.packed, 1);
+            bind(enc, w.scale, 2);
+            bind(enc, w.offset, 3);
+            bind(enc, row_offset(y, first, out_dim), 4);
+            set_u32(enc, in_dim, 5);
+            set_u32(enc, out_dim, 6);
+            if tile == 1 {
+                set_u32(enc, rows, 7);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                grid((out_dim as usize).div_ceil(8), (rows / tile) as usize, 1),
+                grid(64, 1, 1),
+            );
+        }
         return;
     }
     let pso = ctx.pipeline("glimmer_matmul_frac_q4_u4_2row_f32");
@@ -408,23 +433,29 @@ pub fn encode_glimmer_decode_silu_rows(
     rows: u32,
 ) {
     // Each SIMD group reads two complete channels across gate and up.
-    if in_dim % 512 == 0 && inter_dim % 2 == 0 && ((w_gate.packed.offset | w_up.packed.offset) & 7) == 0 {
-        let pso = ctx.pipeline("glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32");
-        enc.setComputePipelineState(&pso);
-        bind(enc, x, 0);
-        bind(enc, w_gate.packed, 1);
-        bind(enc, w_gate.scale, 2);
-        bind(enc, w_gate.offset, 3);
-        bind(enc, w_up.packed, 4);
-        bind(enc, w_up.scale, 5);
-        bind(enc, w_up.offset, 6);
-        bind(enc, y, 7);
-        set_u32(enc, in_dim, 8);
-        set_u32(enc, inter_dim, 9);
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            grid((inter_dim as usize).div_ceil(4), rows as usize, 1),
-            grid(64, 1, 1),
-        );
+    if in_dim.is_multiple_of(512) && inter_dim.is_multiple_of(2) && ((w_gate.packed.offset | w_up.packed.offset) & 7) == 0 {
+        for (first, count, tile) in qmv_row_tiles(rows) {
+            let pso = ctx.pipeline(match tile {
+                4 => "glimmer_silu_batch4_f32",
+                2 => "glimmer_silu_batch2_f32",
+                _ => "glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32",
+            });
+            enc.setComputePipelineState(&pso);
+            bind(enc, row_offset(x, first, in_dim), 0);
+            bind(enc, w_gate.packed, 1);
+            bind(enc, w_gate.scale, 2);
+            bind(enc, w_gate.offset, 3);
+            bind(enc, w_up.packed, 4);
+            bind(enc, w_up.scale, 5);
+            bind(enc, w_up.offset, 6);
+            bind(enc, row_offset(y, first, inter_dim), 7);
+            set_u32(enc, in_dim, 8);
+            set_u32(enc, inter_dim, 9);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                grid((inter_dim as usize).div_ceil(4), (count / tile) as usize, 1),
+                grid(64, 1, 1),
+            );
+        }
         return;
     }
     let pso = ctx.pipeline("glimmer_matmul_frac_q4_fused2_silu_f32");
@@ -669,8 +700,8 @@ pub fn encode_glimmer_matmul_frac_q4_mma64x64(
     out_dim: u32,
     seq_len: u32,
 ) {
-    let full = seq_len % 64 == 0 && out_dim % 64 == 0 && in_dim % 256 == 0
-        && w.packed.offset % 8 == 0;
+    let full = seq_len.is_multiple_of(64) && out_dim.is_multiple_of(64) && in_dim.is_multiple_of(256)
+        && w.packed.offset.is_multiple_of(8);
     let pso = ctx.pipeline(if full {
         "glimmer_matmul_frac_q4_mma64x64_full_f32"
     } else {
@@ -755,12 +786,22 @@ pub fn encode_glimmer_gqa_decode_f16(
     ring_mask: u32,
     max_splits: u32,
 ) {
+    encode_glimmer_gqa_decode_rows_f16(
+        ctx, enc, q, k_cache, v_cache, out, partial_out, partial_ml, total_seq_len, 1, window,
+        num_heads, num_kv_heads, attn_scale, ring_mask, max_splits,
+    );
+}
+
+/// Most rows one decode-order attention dispatch covers; sizes the split-K scratch.
+pub const GLIMMER_ATTN_ROW_BATCH: u32 = 16;
+
+fn decode_attn_splits(total_seq_len: u32, window: u32, max_splits: u32) -> u32 {
     let span = if window > 0 && total_seq_len > window {
         window
     } else {
         total_seq_len
     };
-    let num_splits = if span <= 256 {
+    if span <= 256 {
         1
     } else if span <= 1024 {
         4.min(max_splits)
@@ -768,8 +809,84 @@ pub fn encode_glimmer_gqa_decode_f16(
         8.min(max_splits)
     } else {
         16.min(max_splits)
-    };
+    }
+}
 
+/// Decode-order attention for `rows` consecutive positions whose K/V are already cached.
+/// Row `r` attends over `total_seq_len + r` positions. `q` and `out` hold one
+/// `num_heads * 128` row each; `partial_out` / `partial_ml` must fit
+/// `GLIMMER_ATTN_ROW_BATCH` rows of `max_splits` splits.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_glimmer_gqa_decode_rows_f16(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    q: GlimmerBuf<'_>,
+    k_cache: GlimmerBuf<'_>,
+    v_cache: GlimmerBuf<'_>,
+    out: GlimmerBuf<'_>,
+    partial_out: GlimmerBuf<'_>,
+    partial_ml: GlimmerBuf<'_>,
+    total_seq_len: u32,
+    rows: u32,
+    window: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    attn_scale: f32,
+    ring_mask: u32,
+    max_splits: u32,
+) {
+    let mut first = 0;
+    while first < rows {
+        // Consecutive rows that split the context the same way share a dispatch.
+        let num_splits = decode_attn_splits(total_seq_len + first, window, max_splits);
+        let mut count = 1;
+        while first + count < rows
+            && count < GLIMMER_ATTN_ROW_BATCH
+            && decode_attn_splits(total_seq_len + first + count, window, max_splits) == num_splits
+        {
+            count += 1;
+        }
+        encode_decode_attn_group(
+            ctx,
+            enc,
+            row_offset(q, first, num_heads * 128),
+            k_cache,
+            v_cache,
+            row_offset(out, first, num_heads * 128),
+            partial_out,
+            partial_ml,
+            total_seq_len + first,
+            count,
+            window,
+            num_heads,
+            num_kv_heads,
+            attn_scale,
+            ring_mask,
+            num_splits,
+        );
+        first += count;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_decode_attn_group(
+    ctx: &MetalContext,
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    q: GlimmerBuf<'_>,
+    k_cache: GlimmerBuf<'_>,
+    v_cache: GlimmerBuf<'_>,
+    out: GlimmerBuf<'_>,
+    partial_out: GlimmerBuf<'_>,
+    partial_ml: GlimmerBuf<'_>,
+    total_seq_len: u32,
+    rows: u32,
+    window: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    attn_scale: f32,
+    ring_mask: u32,
+    num_splits: u32,
+) {
     let pso = ctx.pipeline("glimmer_gqa_decode_splitk_f16");
     enc.setComputePipelineState(&pso);
     bind(enc, q, 0);
@@ -785,7 +902,7 @@ pub fn encode_glimmer_gqa_decode_f16(
     set_u32(enc, ring_mask, 10);
     set_u32(enc, num_splits, 11);
     enc.dispatchThreadgroups_threadsPerThreadgroup(
-        grid((num_heads as usize).div_ceil(4), num_splits as usize, 1),
+        grid((num_heads as usize).div_ceil(4), num_splits as usize, rows as usize),
         grid(128, 1, 1),
     );
 
@@ -798,7 +915,7 @@ pub fn encode_glimmer_gqa_decode_f16(
         set_u32(enc, num_heads, 3);
         set_u32(enc, num_splits, 4);
         enc.dispatchThreadgroups_threadsPerThreadgroup(
-            grid(num_heads as usize, 1, 1),
+            grid(num_heads as usize, rows as usize, 1),
             grid(32, 1, 1),
         );
     }
@@ -1368,6 +1485,130 @@ mod tests {
             offsets[i * 2..i * 2 + 2].copy_from_slice(&off);
         }
         (packed, scales, offsets)
+    }
+
+    #[test]
+    fn glimmer_qmv_batch_matches_single_row() {
+        let ctx = Arc::new(MetalContext::new().expect("metal"));
+        let (in_dim, out_dim) = (3584u32, 64u32);
+        let alloc = |seed| {
+            let (p, s, o) = make_frac_q4_fixture(out_dim as usize, in_dim as usize, seed);
+            (
+                ctx.alloc_from_slice(&p).unwrap(),
+                ctx.alloc_from_slice(&s).unwrap(),
+                ctx.alloc_from_slice(&o).unwrap(),
+            )
+        };
+        fn weight(b: &(MetalBuffer, MetalBuffer, MetalBuffer)) -> FracQ4Weight<'_> {
+            FracQ4Weight {
+                packed: GlimmerBuf { buf: &b.0, offset: 0 },
+                scale: GlimmerBuf { buf: &b.1, offset: 0 },
+                offset: GlimmerBuf { buf: &b.2, offset: 0 },
+            }
+        }
+        let (gate, up) = (alloc(7), alloc(11));
+        let max_rows = 17u32;
+        // Irregular magnitudes so that a different summation order changes the bits.
+        let mut state = 0x9E37_79B9u32;
+        let input: Vec<f32> = (0..max_rows * in_dim)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as f32 / u32::MAX as f32 - 0.5) * 6.0
+            })
+            .collect();
+        let x = ctx.alloc_from_slice(&input).unwrap();
+
+        // `first..first + rows` in one call exercises the tiling and its row offsets.
+        let run = |silu: bool, first: u32, rows: u32| -> Vec<u32> {
+            let y = ctx.alloc_buffer((rows * out_dim * 4) as usize).unwrap();
+            let xb = GlimmerBuf { buf: &x, offset: (first * in_dim * 4) as usize };
+            let yb = GlimmerBuf { buf: &y, offset: 0 };
+            KernelDispatcher::new(&ctx).run_sync(|enc| {
+                if silu {
+                    encode_glimmer_decode_silu_rows(
+                        &ctx, enc, xb, weight(&gate), weight(&up), yb, in_dim, out_dim, rows,
+                    );
+                } else {
+                    encode_glimmer_matmul_frac_q4_u4_2row(
+                        &ctx, enc, xb, weight(&gate), yb, in_dim, out_dim, rows,
+                    );
+                }
+            });
+            y.as_slice::<u32>()[..(rows * out_dim) as usize].to_vec()
+        };
+
+        for silu in [false, true] {
+            let single: Vec<u32> = (0..max_rows).flat_map(|r| run(silu, r, 1)).collect();
+            for rows in 2..=max_rows {
+                let batched = run(silu, 0, rows);
+                assert!(
+                    batched == single[..(rows * out_dim) as usize],
+                    "silu={silu} rows={rows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_batched_decode_attention_matches_single_row() {
+        let ctx = Arc::new(MetalContext::new().expect("metal"));
+        let (heads, kv_heads, hd) = (32u32, 2u32, 128u32);
+        let positions = 1100u32;
+        let max_rows = 24u32;
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as f32 / u32::MAX as f32 - 0.5
+        };
+        let kv = |next: &mut dyn FnMut() -> f32| -> Vec<u16> {
+            (0..positions * kv_heads * hd).map(|_| f16::from_f32(next()).to_bits()).collect()
+        };
+        let k = ctx.alloc_from_slice(&kv(&mut next)).unwrap();
+        let v = ctx.alloc_from_slice(&kv(&mut next)).unwrap();
+        let q: Vec<f32> = (0..max_rows * heads * hd).map(|_| next()).collect();
+        let q = ctx.alloc_from_slice(&q).unwrap();
+        let scratch = (GLIMMER_ATTN_ROW_BATCH * heads * 16 * hd * 4) as usize;
+        let partial_out = ctx.alloc_buffer(scratch).unwrap();
+        let partial_ml = ctx.alloc_buffer(scratch / hd as usize * 2).unwrap();
+        let row_len = (heads * hd) as usize;
+
+        let run = |total: u32, window: u32, first: u32, rows: u32| -> Vec<u32> {
+            let out = ctx.alloc_buffer(rows as usize * row_len * 4).unwrap();
+            KernelDispatcher::new(&ctx).run_sync(|enc| {
+                encode_glimmer_gqa_decode_rows_f16(
+                    &ctx,
+                    enc,
+                    row_offset(GlimmerBuf { buf: &q, offset: 0 }, first, heads * hd),
+                    GlimmerBuf { buf: &k, offset: 0 },
+                    GlimmerBuf { buf: &v, offset: 0 },
+                    GlimmerBuf { buf: &out, offset: 0 },
+                    GlimmerBuf { buf: &partial_out, offset: 0 },
+                    GlimmerBuf { buf: &partial_ml, offset: 0 },
+                    total,
+                    rows,
+                    window,
+                    heads,
+                    kv_heads,
+                    0.08838835,
+                    0,
+                    16,
+                );
+            });
+            out.as_slice::<u32>()[..rows as usize * row_len].to_vec()
+        };
+
+        // Lengths straddling the 256 and 1024 split thresholds, with and without a window.
+        for (total, window) in [(1, 0), (250, 0), (1015, 0), (600, 250)] {
+            let single: Vec<u32> = (0..max_rows)
+                .flat_map(|r| run(total + r, window, r, 1))
+                .collect();
+            let batched = run(total, window, 0, max_rows);
+            assert!(batched == single, "total={total} window={window}");
+        }
     }
 
     #[test]

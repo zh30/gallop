@@ -227,6 +227,10 @@ const GLIMMER_KERNELS: &[&str] = &[
     "glimmer_matmul_frac_q4_mma32x64_f32",
     "glimmer_matmul_frac_q4_mma64x64_f32",
     "glimmer_matmul_frac_q4_mma64x64_full_f32",
+    "glimmer_qmv_batch2_f32",
+    "glimmer_qmv_batch4_f32",
+    "glimmer_silu_batch2_f32",
+    "glimmer_silu_batch4_f32",
     "glimmer_qk_norm_rope_kv_write_f16",
     "glimmer_gqa_decode_splitk_f16",
     "glimmer_gqa_decode_reduce_f32",
@@ -490,11 +494,11 @@ impl MetalContext {
                 if let Some(p_str) = path.to_str() {
                     let url = NSURL::fileURLWithPath(&NSString::from_str(p_str));
                     if let Ok(lib) = self.device.newLibraryWithURL_error(&url) {
-                        // Earlier Glimmer libraries used single-row SiLU kernels only.
-                        // Do not dispatch the new multi-row grid against that ABI.
+                        // Earlier Glimmer libraries lack the batched kernels and use
+                        // fast-math decode kernels that verification cannot match.
                         if family == ShaderFamily::Glimmer
                             && lib.newFunctionWithName(&NSString::from_str(
-                                "glimmer_matmul_frac_q4_mma64x64_full_f32",
+                                "glimmer_qmv_batch4_f32",
                             )).is_none()
                         {
                             continue;

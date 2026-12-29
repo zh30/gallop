@@ -568,34 +568,51 @@ kernel void glimmer_dynamic_quant_int8_f32(
 // 6a. Apple MLX-Style `qmv_fast` Shift-Free 32-Lane Coalesced GEMV (B=1!)
 // =============================================================================
 // Exact 256-byte coalesced load per SIMD group (32 lanes x uint2 = 512 weights = 2 exact gs=256 groups!).
-// Pre-scales x by exact powers of 2 (1, 1/16, 1/256, 1/4096) -> ZERO shifts, ZERO unpacks in inner loop!
 // Requires: in_dim % 512 == 0, w.packed.offset % 8 == 0.
-inline float qmv_fast_load_x16(device const float4* x4, uint idx4, thread float* xt) {
+//
+// Speculative verification must reproduce B=1 decode bit for bit, so every kernel from
+// here to the end of the batched section builds on these helpers with a fixed operation
+// order: no reassociation, no implicit contraction, explicit `fma` only. Under fast math
+// the compiler orders single-row and multi-row kernels differently.
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+
+// Loads 16 inputs and returns their sum.
+inline float qmv_load_x16(device const float4* x4, uint idx4, thread float4* xv) {
     float4 s = float4(0.0f);
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
-        float4 v = x4[idx4 + i];
-        s += v;
-        xt[i * 4u + 0u] = v.x;
-        xt[i * 4u + 1u] = v.y * (1.0f / 16.0f);
-        xt[i * 4u + 2u] = v.z * (1.0f / 256.0f);
-        xt[i * 4u + 3u] = v.w * (1.0f / 4096.0f);
+        xv[i] = x4[idx4 + i];
+        s += xv[i];
     }
     return (s.x + s.y) + (s.z + s.w);
 }
 
-inline float qmv_fast_dot16(uint2 pw, thread const float* xt, float sc, float bi, float sum_x) {
-    ushort4 u = as_type<ushort4>(pw);
-    float acc = 0.0f;
-    acc += xt[ 0] * float(u.x & 0x000Fu) + xt[ 1] * float(u.x & 0x00F0u)
-         + xt[ 2] * float(u.x & 0x0F00u) + xt[ 3] * float(u.x & 0xF000u);
-    acc += xt[ 4] * float(u.y & 0x000Fu) + xt[ 5] * float(u.y & 0x00F0u)
-         + xt[ 6] * float(u.y & 0x0F00u) + xt[ 7] * float(u.y & 0xF000u);
-    acc += xt[ 8] * float(u.z & 0x000Fu) + xt[ 9] * float(u.z & 0x00F0u)
-         + xt[10] * float(u.z & 0x0F00u) + xt[11] * float(u.z & 0xF000u);
-    acc += xt[12] * float(u.w & 0x000Fu) + xt[13] * float(u.w & 0x00F0u)
-         + xt[14] * float(u.w & 0x0F00u) + xt[15] * float(u.w & 0xF000u);
-    return fma(acc, sc, sum_x * bi);
+// 16 packed nibbles -> exact half integers in element order (0x6400 unpack, no i2f).
+inline void qmv_nib16(uint2 pw, thread half4* n) {
+    n[0] = unpack_u16_q4_raw_h4(pw.x);
+    n[1] = unpack_u16_q4_raw_h4(pw.x >> 16u);
+    n[2] = unpack_u16_q4_raw_h4(pw.y);
+    n[3] = unpack_u16_q4_raw_h4(pw.y >> 16u);
+}
+
+inline float qmv_dot16(thread const float4* xv, thread const half4* n, float sc, float bi, float sum_x) {
+    float d = xv[0].x * float(n[0].x);
+    d = fma(xv[0].y, float(n[0].y), d);
+    d = fma(xv[0].z, float(n[0].z), d);
+    d = fma(xv[0].w, float(n[0].w), d);
+    #pragma unroll
+    for (uint i = 1u; i < 4u; ++i) {
+        d = fma(xv[i].x, float(n[i].x), d);
+        d = fma(xv[i].y, float(n[i].y), d);
+        d = fma(xv[i].z, float(n[i].z), d);
+        d = fma(xv[i].w, float(n[i].w), d);
+    }
+    return fma(d, sc, sum_x * bi);
+}
+
+inline float qmv_silu_mul(float gate, float up) {
+    return gate / (1.0f + exp(-gate)) * up;
 }
 
 // Grid: (ceil(out_dim / 8), seq_len, 1), TG: (64, 1, 1) (2 SGs x 4 rows/SG = 8 rows/TG)
@@ -626,21 +643,22 @@ kernel void glimmer_matmul_frac_q4_qmv_fast_f32(
     device const float4* x4 = (device const float4*)(x + ulong(tok) * ulong(in_dim));
 
     float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float xt[16];
+    float4 xv[4];
 
     uint n_blocks = in_dim >> 9; // multiples of 512
     for (uint b = 0u; b < n_blocks; ++b) {
         uint idx4 = (b << 7) + (lane << 2);
-        float sum_x = qmv_fast_load_x16(x4, idx4, xt);
+        float sum_x = qmv_load_x16(x4, idx4, xv);
         ulong w_off = w_base + ulong(b << 5);
         ulong s_off = s_base + ulong(b << 1);
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
-            uint2 pw = w_u2[w_off + r * u2_per_row];
+            half4 n[4];
+            qmv_nib16(w_u2[w_off + r * u2_per_row], n);
             ulong si = s_off + r * num_groups;
             float sc = float(load_f16_u8(w_scale_f16, si));
             float bi = float(load_f16_u8(w_offset_f16, si)) * sc;
-            res[r] += qmv_fast_dot16(pw, xt, sc, bi, sum_x);
+            res[r] += qmv_dot16(xv, n, sc, bi, sum_x);
         }
     }
 
@@ -717,20 +735,21 @@ kernel void glimmer_matmul_frac_q4_fused4_qmv_fast_f32(
     device const float4* x4 = (device const float4*)x;
 
     float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float xt[16];
+    float4 xv[4];
     uint n_blocks = in_dim >> 9;
     for (uint b = 0u; b < n_blocks; ++b) {
-        float sum_x = qmv_fast_load_x16(x4, (b << 7) + (lane << 2), xt);
+        float sum_x = qmv_load_x16(x4, (b << 7) + (lane << 2), xv);
         ulong w_off_b = w_base + ulong(b << 5);
         ulong s_off_b = s_base + ulong(b << 1);
         #pragma unroll
         for (uint r = 0u; r < 4u; ++r) {
             uint src = min(r, last_row);
-            uint2 pw = w_u2[w_off_b + ulong(src) * ulong(u2_per_row)];
+            half4 n[4];
+            qmv_nib16(w_u2[w_off_b + ulong(src) * ulong(u2_per_row)], n);
             ulong si = s_off_b + ulong(src) * ulong(num_groups);
             float sc = float(load_f16_u8(w_sc, si));
             float bi = float(load_f16_u8(w_off, si)) * sc;
-            res[r] += qmv_fast_dot16(pw, xt, sc, bi, sum_x);
+            res[r] += qmv_dot16(xv, n, sc, bi, sum_x);
         }
     }
     #pragma unroll
@@ -775,24 +794,25 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
 
     float rg[2] = {0.0f, 0.0f};
     float ru[2] = {0.0f, 0.0f};
-    float xt[16];
+    float4 xv[4];
     uint n_blocks = in_dim >> 9;
     for (uint b = 0u; b < n_blocks; ++b) {
-        float sum_x = qmv_fast_load_x16(x4, (b << 7) + (lane << 2), xt);
+        float sum_x = qmv_load_x16(x4, (b << 7) + (lane << 2), xv);
         ulong w_off_b = w_base + ulong(b << 5);
         ulong s_off_b = s_base + ulong(b << 1);
         #pragma unroll
         for (uint r = 0u; r < 2u; ++r) {
             ulong wi = w_off_b + r * u2_per_row;
             ulong si = s_off_b + r * num_groups;
-            uint2 pg = wg_u2[wi];
-            uint2 pu = wu_u2[wi];
+            half4 ng[4], nu[4];
+            qmv_nib16(wg_u2[wi], ng);
+            qmv_nib16(wu_u2[wi], nu);
             float scg = float(load_f16_u8(sg_f16, si));
             float big = float(load_f16_u8(og_f16, si)) * scg;
             float scu = float(load_f16_u8(su_f16, si));
             float biu = float(load_f16_u8(ou_f16, si)) * scu;
-            rg[r] += qmv_fast_dot16(pg, xt, scg, big, sum_x);
-            ru[r] += qmv_fast_dot16(pu, xt, scu, biu, sum_x);
+            rg[r] += qmv_dot16(xv, ng, scg, big, sum_x);
+            ru[r] += qmv_dot16(xv, nu, scu, biu, sum_x);
         }
     }
     #pragma unroll
@@ -800,10 +820,177 @@ kernel void glimmer_matmul_frac_q4_fused2_silu_qmv_fast_f32(
         float g = simd_sum(rg[r]);
         float u = simd_sum(ru[r]);
         if (lane == 0u) {
-            y[row0 + r] = silu_f32(g) * u;
+            y[row0 + r] = qmv_silu_mul(g, u);
         }
     }
 }
+
+// =============================================================================
+// 6a'. Batched qmv_fast: one weight decode shared by T input rows
+// =============================================================================
+// Verification is ALU-bound, so decoding each weight word once for T rows is what pays.
+// Per (input row, output channel) the operations are those of the single-row kernels
+// above. T = 4 measured fastest on M2 Max; larger tiles spill registers. Callers only
+// dispatch full tiles and send remainders to smaller kernels.
+
+// Grid: (ceil(out_dim / 8), rows / T, 1), TG: (64, 1, 1). out_dim % 4 == 0.
+template<uint T>
+kernel void glimmer_qmv_batch(
+    device const float* x [[buffer(0)]],
+    device const uint2* w_u2 [[buffer(1)]],
+    device const uchar* w_scale_f16 [[buffer(2)]],
+    device const uchar* w_offset_f16 [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant uint& in_dim [[buffer(5)]],
+    constant uint& out_dim [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row0 = tgid.x * 8u + sg * 4u;
+    if (row0 >= out_dim) return;
+    uint tok0 = tgid.y * T;
+
+    uint num_groups = in_dim >> 8;
+    uint u2_per_row = in_dim >> 4;
+    ulong w_base = ulong(row0) * ulong(u2_per_row) + ulong(lane);
+    ulong s_base = ulong(row0) * ulong(num_groups) + ulong(lane >> 4);
+    device const float4* x4 = (device const float4*)(x + ulong(tok0) * ulong(in_dim));
+
+    float res[T][4] = {};
+    uint n_blocks = in_dim >> 9;
+    for (uint b = 0u; b < n_blocks; ++b) {
+        half4 n[4][4];
+        float sc[4], bi[4];
+        ulong w_off = w_base + ulong(b << 5);
+        ulong s_off = s_base + ulong(b << 1);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            qmv_nib16(w_u2[w_off + r * u2_per_row], n[r]);
+            ulong si = s_off + r * num_groups;
+            sc[r] = float(load_f16_u8(w_scale_f16, si));
+            bi[r] = float(load_f16_u8(w_offset_f16, si)) * sc[r];
+        }
+        uint idx4 = (b << 7) + (lane << 2);
+        #pragma unroll
+        for (uint t = 0u; t < T; ++t) {
+            float4 xv[4];
+            float sum_x = qmv_load_x16(x4 + t * (in_dim >> 2), idx4, xv);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                res[t][r] += qmv_dot16(xv, n[r], sc[r], bi[r], sum_x);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < T; ++t) {
+        ulong yb = ulong(tok0 + t) * ulong(out_dim) + ulong(row0);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            float v = simd_sum(res[t][r]);
+            if (lane == 0u) {
+                y[yb + ulong(r)] = v;
+            }
+        }
+    }
+}
+
+// Gate + up + SiLU, 2 SGs x 2 channels per threadgroup.
+// Grid: (ceil(inter_dim / 4), rows / T, 1), TG: (64, 1, 1). inter_dim % 2 == 0.
+template<uint T>
+kernel void glimmer_silu_batch(
+    device const float* x [[buffer(0)]],
+    device const uint2* wg_u2 [[buffer(1)]],
+    device const uchar* sg_f16 [[buffer(2)]],
+    device const uchar* og_f16 [[buffer(3)]],
+    device const uint2* wu_u2 [[buffer(4)]],
+    device const uchar* su_f16 [[buffer(5)]],
+    device const uchar* ou_f16 [[buffer(6)]],
+    device float* y [[buffer(7)]],
+    constant uint& in_dim [[buffer(8)]],
+    constant uint& inter_dim [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row0 = tgid.x * 4u + sg * 2u;
+    if (row0 >= inter_dim) return;
+    uint tok0 = tgid.y * T;
+
+    uint num_groups = in_dim >> 8;
+    uint u2_per_row = in_dim >> 4;
+    ulong w_base = ulong(row0) * ulong(u2_per_row) + ulong(lane);
+    ulong s_base = ulong(row0) * ulong(num_groups) + ulong(lane >> 4);
+    device const float4* x4 = (device const float4*)(x + ulong(tok0) * ulong(in_dim));
+
+    float rg[T][2] = {};
+    float ru[T][2] = {};
+    uint n_blocks = in_dim >> 9;
+    for (uint b = 0u; b < n_blocks; ++b) {
+        half4 ng[2][4], nu[2][4];
+        float scg[2], big[2], scu[2], biu[2];
+        ulong w_off = w_base + ulong(b << 5);
+        ulong s_off = s_base + ulong(b << 1);
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            ulong wi = w_off + r * u2_per_row;
+            ulong si = s_off + r * num_groups;
+            qmv_nib16(wg_u2[wi], ng[r]);
+            qmv_nib16(wu_u2[wi], nu[r]);
+            scg[r] = float(load_f16_u8(sg_f16, si));
+            big[r] = float(load_f16_u8(og_f16, si)) * scg[r];
+            scu[r] = float(load_f16_u8(su_f16, si));
+            biu[r] = float(load_f16_u8(ou_f16, si)) * scu[r];
+        }
+        uint idx4 = (b << 7) + (lane << 2);
+        #pragma unroll
+        for (uint t = 0u; t < T; ++t) {
+            float4 xv[4];
+            float sum_x = qmv_load_x16(x4 + t * (in_dim >> 2), idx4, xv);
+            #pragma unroll
+            for (uint r = 0u; r < 2u; ++r) {
+                rg[t][r] += qmv_dot16(xv, ng[r], scg[r], big[r], sum_x);
+                ru[t][r] += qmv_dot16(xv, nu[r], scu[r], biu[r], sum_x);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < T; ++t) {
+        ulong yb = ulong(tok0 + t) * ulong(inter_dim) + ulong(row0);
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            float g = simd_sum(rg[t][r]);
+            float u = simd_sum(ru[t][r]);
+            if (lane == 0u) {
+                y[yb + ulong(r)] = qmv_silu_mul(g, u);
+            }
+        }
+    }
+}
+
+#define GLIMMER_QMV_BATCH(T)                                                            \
+    template [[host_name("glimmer_qmv_batch" #T "_f32")]]                               \
+    kernel void glimmer_qmv_batch<T>(                                                   \
+        device const float*, device const uint2*, device const uchar*,                  \
+        device const uchar*, device float*, constant uint&, constant uint&,             \
+        uint2, uint);                                                                   \
+    template [[host_name("glimmer_silu_batch" #T "_f32")]]                              \
+    kernel void glimmer_silu_batch<T>(                                                  \
+        device const float*, device const uint2*, device const uchar*,                  \
+        device const uchar*, device const uint2*, device const uchar*,                  \
+        device const uchar*, device float*, constant uint&, constant uint&,             \
+        uint2, uint);
+
+GLIMMER_QMV_BATCH(2)
+GLIMMER_QMV_BATCH(4)
+
+// Back to the library defaults for the MMA and attention kernels.
+#pragma METAL fp math_mode(fast)
+#pragma METAL fp contract(fast)
 
 // =============================================================================
 // 6b. Ultra-Fast M=8 N=32 K_tile=64 Aligned-8 MMA (0.768 ms, 89.3 GB/s, FP32!)
@@ -2507,7 +2694,9 @@ kernel void glimmer_qk_norm_rope_kv_write_f16(
 // =============================================================================
 // 12. High-Speed FP16 GQA Decode Attention (4 Q-Heads Sharing 1 KV Head per TG!)
 // =============================================================================
-// Grid: (num_heads / 4, num_splits, 1), TG: (128, 1, 1)
+// Grid: (num_heads / 4, num_splits, rows), TG: (128, 1, 1)
+// Row r attends over `total_seq_len + r` positions, so B=1 decode and batched verification
+// run the same compiled code. All rows of one dispatch must share `num_splits`.
 // 16:1 GQA: 4 consecutive Q heads share the exact same KV head (L1 hit, zero barrier!).
 // When num_splits == 1, writes directly into `out` (zero reduce kernel needed!).
 kernel void glimmer_gqa_decode_splitk_f16(
@@ -2523,9 +2712,15 @@ kernel void glimmer_gqa_decode_splitk_f16(
     constant float& attn_scale [[buffer(9)]],
     constant uint& ring_mask [[buffer(10)]],
     constant uint& num_splits [[buffer(11)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    uint row = tgid.z;
+    uint row_len = total_seq_len + row;
+    q += ulong(row) * ulong(num_heads) * 128ul;
+    partial_out += ulong(row) * ulong(num_heads) * ulong(num_splits) * 128ul;
+    partial_ml += ulong(row) * ulong(num_heads) * ulong(num_splits) * 2ul;
+
     uint sg = tid >> 5;           // 0..3 -> 4 Q heads in same KV group
     uint lane = tid & 31u;        // 0..31 -> 4 dims/lane = 128 dims!
     uint qh = tgid.x * 4u + sg;
@@ -2536,11 +2731,11 @@ kernel void glimmer_gqa_decode_splitk_f16(
     uint kh = qh / gqa;
     uint kv_dim4 = (num_kv_heads * 128u) >> 2; // 64 float4/half4 per slot
 
-    uint t_min = (window > 0u && total_seq_len > window) ? (total_seq_len - window) : 0u;
-    uint span = total_seq_len - t_min;
+    uint t_min = (window > 0u && row_len > window) ? (row_len - window) : 0u;
+    uint span = row_len - t_min;
     uint chunk = (span + num_splits - 1u) / num_splits;
     uint t0 = t_min + sp * chunk;
-    uint t1 = min(total_seq_len, t0 + chunk);
+    uint t1 = min(row_len, t0 + chunk);
 
     device const float4* q4 = (device const float4*)(q + ulong(qh) * 128ul);
     float4 qv = q4[lane];
@@ -2582,18 +2777,21 @@ kernel void glimmer_gqa_decode_splitk_f16(
     }
 }
 
-// Grid: (num_heads, 1, 1), TG: (32, 1, 1)
+// Grid: (num_heads, rows, 1), TG: (32, 1, 1)
 kernel void glimmer_gqa_decode_reduce_f32(
     device const float* partial_out [[buffer(0)]],
     device const float* partial_ml [[buffer(1)]],
     device float* out [[buffer(2)]],
     constant uint& num_heads [[buffer(3)]],
     constant uint& num_splits [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]]
 ) {
-    uint qh = tgid;
+    uint qh = tgid.x;
     if (qh >= num_heads) return;
+    partial_out += ulong(tgid.y) * ulong(num_heads) * ulong(num_splits) * 128ul;
+    partial_ml += ulong(tgid.y) * ulong(num_heads) * ulong(num_splits) * 2ul;
+    out += ulong(tgid.y) * ulong(num_heads) * 128ul;
 
     float m_max = -INFINITY;
     for (uint s = 0u; s < num_splits; ++s) {
