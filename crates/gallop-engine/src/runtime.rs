@@ -2892,6 +2892,12 @@ impl GallopRuntime {
             .min(max_ctx.saturating_sub(prompt_len));
         let temperature = req.temperature.unwrap_or(0.6);
 
+        // Applied per request so that configuration updates take effect without a reload.
+        let exact_verify = g.config.exact_verify;
+        if let Some(m) = g.glimmer_model.as_mut() {
+            m.exact_verify = exact_verify;
+        }
+
         // Exact L1 / L2 UMA / L3 NVMe tiered prefix cache lookup!
         let use_dflash = g.glimmer_dflash.is_ready();
         let lcp_raw = g
@@ -3079,7 +3085,7 @@ impl GallopRuntime {
             let mut parser = GlimmerStreamParser::new();
             let mut emitted_tool_call = false;
 
-            let mut budget = DflashBudget::default();
+            let mut budget = DflashBudget::new(exact_verify);
             let mut suffix_zero_streak: usize = 0;
             let mut suffix_cooldown: usize = 0;
             let mut pending_inject: Option<(usize, usize)> = None;

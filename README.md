@@ -41,7 +41,7 @@ Engineered for **Apple Silicon** (`M2 Max` 64 GB UMA roofline-tuned) with first-
 
 ## Verified Performance (Apple M2 Max, 38-Core GPU, 64 GB UMA)
 
-Measured on real weights with `0` NaNs and exact greedy/speculative parity:
+Measured on real weights with `0` NaNs. Qwen4 and Inkling-2-Mini have exact greedy/speculative parity. Muse Glimmer verifies drafts with faster FP16 kernels by default, so its output can differ from plain greedy decode unless `gallopd` runs with `--exact-verify`:
 
 | Model | Workload / Path | Throughput | Latency / Notes |
 |---|---|---:|---|
@@ -181,6 +181,7 @@ cargo test --release --workspace
 | `--sync-pi` | `false` | Sync `~/.pi/agent/models.json` with timestamped backup |
 | `--no-dspark` | `false` | Disable speculative decoding |
 | `--no-radix` | `false` | Disable 3-tier prefix cache |
+| `--exact-verify` | `false` | Muse Glimmer only: make speculative decoding match plain greedy decode bit for bit, at lower speed |
 
 ---
 

@@ -81,23 +81,25 @@ struct DFlash2Scratch {
     selector_gate: MetalBuffer,  // [15, 256] f32
 }
 
-/// Per-request verification budget for the decode-order target. Each extra
-/// row now has a material cost. Decide before looking at the sampled block:
-/// selecting a prefix by the sampled IDs would condition the proposal law.
+/// Per-request verification budget, tuned to the kernels that verify the drafts.
+///
+/// Exact verification makes every extra row expensive, so it shortens or suspends blocks
+/// early. The default matrix verification is cheap enough to always check seven drafts
+/// and to back off only after repeated losses.
 pub struct DflashBudget {
+    exact: bool,
     drafts: usize,
     slow_rounds: usize,
+    zero_rounds: usize,
     cooldown: usize,
     decode_ms: f32,
 }
 
-impl Default for DflashBudget {
-    fn default() -> Self {
-        Self { drafts: 7, slow_rounds: 0, cooldown: 0, decode_ms: 53.0 }
-    }
-}
-
 impl DflashBudget {
+    pub fn new(exact: bool) -> Self {
+        Self { exact, drafts: 7, slow_rounds: 0, zero_rounds: 0, cooldown: 0, decode_ms: 53.0 }
+    }
+
     /// Reserve one output for the target's correction or bonus token.
     /// Zero means perform a normal decode step without running the drafter.
     pub fn limit(&self, remaining: usize) -> usize {
@@ -107,14 +109,14 @@ impl DflashBudget {
         self.drafts.min(remaining - 1)
     }
 
-    /// Greedy drafts are deterministic. With a diffuse first slot, a rejection
-    /// wastes the rest of the block, so verify only the first candidate.
+    /// Greedy drafts are deterministic. With exact verification and a diffuse first slot,
+    /// a rejection wastes the rest of the block, so verify only the first candidate.
     /// Never condition the sampled path on a proposed token.
     pub fn greedy_limit(&self, remaining: usize, first_confidence: f32) -> usize {
         if self.limit(remaining) == 0 {
             return 0;
         }
-        if first_confidence < 0.25 {
+        if self.exact && first_confidence < 0.25 {
             1
         } else {
             7.min(remaining - 1)
@@ -129,19 +131,32 @@ impl DflashBudget {
     }
 
     pub fn record_block(&mut self, drafted: usize, accepted: usize, elapsed_ms: f32) {
-        if elapsed_ms > (accepted + 1) as f32 * self.decode_ms {
-            // Probe with a smaller block before suspending speculation.
-            self.drafts = 3;
-            self.slow_rounds += 1;
-            if self.slow_rounds >= 3 || (drafted <= 3 && self.slow_rounds >= 2) {
-                self.cooldown = 8;
+        let tokens = (accepted + 1) as f32;
+        if self.exact {
+            if elapsed_ms > tokens * self.decode_ms {
+                // Probe with a smaller block before suspending speculation.
+                self.drafts = 3;
+                self.slow_rounds += 1;
+                if self.slow_rounds >= 3 || (drafted <= 3 && self.slow_rounds >= 2) {
+                    self.cooldown = 8;
+                    self.slow_rounds = 0;
+                }
+            } else {
                 self.slow_rounds = 0;
+                if accepted == drafted {
+                    self.drafts = 7;
+                }
             }
-        } else {
+            return;
+        }
+        // Pause after four rounds below 92% of plain decode, or three with no accepts.
+        let slow = tokens * self.decode_ms < 0.92 * elapsed_ms;
+        self.slow_rounds = if slow { self.slow_rounds + 1 } else { 0 };
+        self.zero_rounds = if accepted == 0 { self.zero_rounds + 1 } else { 0 };
+        if self.zero_rounds >= 3 || self.slow_rounds >= 4 {
+            self.cooldown = 8;
+            self.zero_rounds = 0;
             self.slow_rounds = 0;
-            if accepted == drafted {
-                self.drafts = 7;
-            }
         }
     }
 }
@@ -1530,7 +1545,7 @@ mod tests {
 
     #[test]
     fn verification_budget_respects_output_limit_and_recovers() {
-        let mut budget = DflashBudget::default();
+        let mut budget = DflashBudget::new(true);
         assert_eq!(budget.limit(3), 0);
         assert_eq!(budget.limit(5), 4);
         assert_eq!(budget.greedy_limit(5, 0.1), 1);
@@ -1546,6 +1561,24 @@ mod tests {
         assert_eq!(budget.limit(32), 3);
         budget.record_block(3, 3, 156.0);
         assert_eq!(budget.limit(32), 7);
+    }
+
+    #[test]
+    fn fast_verification_budget_keeps_full_blocks_and_backs_off() {
+        let mut budget = DflashBudget::new(false);
+        assert_eq!(budget.greedy_limit(32, 0.1), 7);
+        for _ in 0..3 {
+            budget.record_block(7, 1, 160.0);
+            assert_eq!(budget.limit(32), 7);
+        }
+        budget.record_block(7, 1, 160.0);
+        assert_eq!(budget.limit(32), 0);
+
+        let mut budget = DflashBudget::new(false);
+        for _ in 0..3 {
+            budget.record_block(7, 0, 40.0);
+        }
+        assert_eq!(budget.limit(32), 0);
     }
 
     #[test]

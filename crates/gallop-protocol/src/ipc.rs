@@ -124,6 +124,10 @@ pub struct EngineConfig {
     pub enable_dspark: bool,
     /// Enable Radix Tree prefix KV + Conv state caching across multi-turn Pi Agent loops.
     pub enable_radix_cache: bool,
+    /// Make Glimmer speculative verification match plain greedy decode bit for bit, at
+    /// lower speculative throughput.
+    #[serde(default)]
+    pub exact_verify: bool,
     /// Hard cap on Radix + KV unified memory pool in MiB to guarantee zero swap on 64GB M2 Max.
     pub kv_memory_budget_mib: usize,
     /// Default thinking effort when request does not specify `reasoning_effort`.
@@ -146,6 +150,7 @@ impl Default for EngineConfig {
             kv_precision: KvPrecision::Q8_0,
             enable_dspark: true,
             enable_radix_cache: true,
+            exact_verify: false,
             kv_memory_budget_mib: 16_384,
             default_reasoning_effort: ReasoningEffort::XHigh,
             privacy_zeroize_on_purge: true,

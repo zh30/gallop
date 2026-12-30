@@ -7,7 +7,8 @@
 //! - 4 `CenteredRMSNorm` (`1.0 + w`) per layer (pre eps=1e-5, post eps=1e-8) + standard final `RMSNorm` (`w`, eps=1e-5)
 //! - Weightless `qk_norm` (eps=1e-5), `Q *= qk_scale_factor (3.87)`, HF half-split RoPE, `sigmoid(gate) * attn_out`
 //! - `fractional_q4` (gs=256, IEEE FP16 scales/offsets) with 128-bit dual-row / fused4 / fused2_silu GEMV for `B=1`
-//!   and hardware `simdgroup_matrix` MMA (`32x64` / `64x64`) for prefill. Verification uses decode-order reductions.
+//!   and `simdgroup_matrix` MMA (`32x64` / `64x64`) for prefill and speculative verification.
+//!   `exact_verify` switches verification to the B=1 decode reductions.
 //! - Hybrid FP16 KV cache (4096-slot ring buffer for 39 local SWA layers = 163 MB; linear FP16 for 13 global layers)
 //! - GPU-side KV write (zero CPU memcpy), 2-CB pipelining, 2-pass zero-copy GPU Argmax, and DFlash-2 tap hooks!
 
@@ -241,6 +242,12 @@ pub struct GlimmerMetalModel {
     pub use_int8_act_quant: bool,
     /// Enable 2-CB CPU/GPU overlap during B=1 decode (default: true).
     pub use_2cb_decode: bool,
+    /// Run speculative verification through the B=1 decode kernels (default: false).
+    ///
+    /// The default matrix kernels are faster but round activations and weights to FP16, so
+    /// speculative and plain greedy output can differ. Set this when they must match bit
+    /// for bit.
+    pub exact_verify: bool,
     /// Target layer output indices to tap into `scratch.tap_hidden` (e.g. `[0, 12, 24, 36, 48]`).
     pub tap_layer_outs: [usize; 5],
 }
@@ -332,6 +339,7 @@ impl GlimmerMetalModel {
             scratch,
             use_int8_act_quant: true,
             use_2cb_decode: true,
+            exact_verify: false,
             tap_layer_outs: GLIMMER_DFLASH2_TAP_LAYER_OUTS,
         })
     }
@@ -472,8 +480,8 @@ impl GlimmerMetalModel {
             do_quant,
         );
 
-        // Verification must reproduce the decode reductions, including rounding before
-        // dynamic quantization. MMA prefill uses a different accumulation order.
+        // `VERIFY` reproduces the decode reductions, including rounding before dynamic
+        // quantization. The MMA kernels use FP16 inputs and a different accumulation order.
         let project = if VERIFY {
             encode_glimmer_matmul_frac_q4_u4_2row
         } else {
@@ -702,6 +710,37 @@ impl GlimmerMetalModel {
         );
     }
 
+    /// One layer of a speculative verification pass, on the kernels `exact_verify` selects.
+    fn encode_verify_layer(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        lw: &GlimmerLayerWeights,
+        start_pos: usize,
+        seq_len: usize,
+        capture_taps: bool,
+    ) {
+        if self.exact_verify {
+            self.encode_layer::<true>(enc, lw, start_pos, seq_len, capture_taps);
+        } else {
+            self.encode_layer::<false>(enc, lw, start_pos, seq_len, capture_taps);
+        }
+    }
+
+    fn encode_verify_lm_head(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        hidden_row_offset: usize,
+        num_logits_rows: usize,
+        apply_softcap: bool,
+        run_argmax: bool,
+    ) {
+        if self.exact_verify {
+            self.encode_lm_head::<true>(enc, hidden_row_offset, num_logits_rows, apply_softcap, run_argmax);
+        } else {
+            self.encode_lm_head::<false>(enc, hidden_row_offset, num_logits_rows, apply_softcap, run_argmax);
+        }
+    }
+
     fn encode_lm_head<const VERIFY: bool>(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -917,8 +956,8 @@ impl GlimmerMetalModel {
     }
 
     /// Batched forward for speculative verification (`tokens.len() <= 32`, e.g. DFlash-2 `B=16`).
-    /// Returns one GPU argmax per position using decode-order reductions. When
-    /// requested, tap rows remain available for injection after accepting a prefix.
+    /// Returns one GPU argmax per position. When requested, tap rows remain available
+    /// for injection after accepting a prefix.
     pub fn forward_batch_verify_greedy(
         &mut self,
         tokens: &[u32],
@@ -962,14 +1001,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head::<true>(enc, 0, n, false, true);
+                self.encode_verify_lm_head(enc, 0, n, false, true);
             },
         );
 
@@ -1030,14 +1069,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head::<true>(enc, 0, n, true, false);
+                self.encode_verify_lm_head(enc, 0, n, true, false);
             },
         );
 
@@ -1101,14 +1140,14 @@ impl GlimmerMetalModel {
                     true,
                 );
                 for lw in &self.layers[..split] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
             },
             |enc| {
                 for lw in &self.layers[split..] {
-                    self.encode_layer::<true>(enc, lw, start_pos, n, capture_taps);
+                    self.encode_verify_layer(enc, lw, start_pos, n, capture_taps);
                 }
-                self.encode_lm_head::<true>(enc, 0, n, true, false);
+                self.encode_verify_lm_head(enc, 0, n, true, false);
                 encode_glimmer_verify_softmax_stats(
                     &self.ctx,
                     enc,

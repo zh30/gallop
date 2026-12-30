@@ -19,6 +19,7 @@ fn verify_matches_decode() -> Result<()> {
     let prompt = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Write a concise Rust function to compute Fibonacci numbers iteratively.<|eot|><|start|>assistant";
     let ids = tokenizer.encode(prompt, false).unwrap();
     let mut model = GlimmerMetalModel::load(Arc::new(MetalContext::new()?), files, 8192)?;
+    model.exact_verify = true;
     let argmax = |v: &[f32]| {
         assert!(v.iter().all(|x| x.is_finite()));
         v.iter()
@@ -94,6 +95,22 @@ fn verify_matches_decode() -> Result<()> {
                 "verify B={b} {:.2} ms per block, all logits identical",
                 ms / steps.div_ceil(b) as f64
             );
+        }
+        if len == ids.len() {
+            // The default matrix kernels round differently, so only require that they
+            // agree with decode on most positions. A broken path agrees on almost none.
+            model.exact_verify = false;
+            model.truncate_cache(len);
+            let mut agree = 0;
+            for (chunk, expected) in tokens.chunks(8).zip(reference.chunks(8)) {
+                let logits = model.forward_batch_verify_logits(chunk, true)?;
+                for (row, r) in logits.chunks_exact(expected[0].len()).zip(expected) {
+                    agree += usize::from(argmax(row) == argmax(r));
+                }
+            }
+            println!("fast verify agrees with decode on {agree}/{steps} positions");
+            assert!(agree * 4 >= steps * 3, "fast verify agreement {agree}/{steps}");
+            model.exact_verify = true;
         }
     }
     Ok(())
