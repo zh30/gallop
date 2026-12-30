@@ -30,6 +30,9 @@ struct Args {
     no_int8_act: bool,
     #[arg(long)]
     no_2cb: bool,
+    /// Verify drafts with the decode kernels and require speculative output to match.
+    #[arg(long)]
+    exact_verify: bool,
     #[arg(long, default_value_t = 0)]
     long_ctx: usize,
 }
@@ -65,11 +68,12 @@ fn main() -> Result<()> {
         ctx.device_name
     );
     println!(
-        " GPU weights mmap: {:.2} GiB | Max ctx: {}K | INT8a={} | 2-CB={}",
+        " GPU weights mmap: {:.2} GiB | Max ctx: {}K | INT8a={} | 2-CB={} | exact verify={}",
         files.gpu_weights_mib() as f32 / 1024.0,
         args.max_context / 1024,
         !args.no_int8_act,
-        !args.no_2cb
+        !args.no_2cb,
+        args.exact_verify
     );
     println!("========================================================================");
 
@@ -77,6 +81,7 @@ fn main() -> Result<()> {
     let mut model = GlimmerMetalModel::load(ctx.clone(), files, args.max_context)?;
     model.use_int8_act_quant = !args.no_int8_act;
     model.use_2cb_decode = !args.no_2cb;
+    model.exact_verify = args.exact_verify;
     println!(
         "Model load: {:.0} ms | KV cache: {:.1} MiB",
         t0.elapsed().as_secs_f64() * 1000.0,
@@ -224,7 +229,7 @@ fn main() -> Result<()> {
             let mut draft_inj_ms_acc = 0.0f64;
             let mut verify_ms_acc = 0.0f64;
             let mut singles = 0usize;
-            let mut budget = DflashBudget::default();
+            let mut budget = DflashBudget::new(model.exact_verify);
             let mut pending_inject: Option<(usize, usize)> = None;
 
 
@@ -307,7 +312,7 @@ fn main() -> Result<()> {
             let spec_tps = spec_n as f64 / (spec_ms / 1000.0);
             let matches = ref_greedy.iter().zip(&spec_tokens).take_while(|(a,b)| a == b).count();
             anyhow::ensure!(
-                spec_tokens == ref_greedy,
+                !model.exact_verify || spec_tokens == ref_greedy,
                 "{label}: greedy mismatch at output {} (reference {:?}, verified {:?})",
                 matches + 1, ref_greedy.get(matches), spec_tokens.get(matches)
             );
@@ -365,7 +370,7 @@ fn main() -> Result<()> {
                 let mut draft_ms = 0.0f64;
                 let mut verify_ms = 0.0f64;
                 let mut singles = 0usize;
-                let mut budget = DflashBudget::default();
+                let mut budget = DflashBudget::new(model.exact_verify);
                 let mut pending_inject: Option<(usize, usize)> = None;
                 let mut single_rng = rand::rngs::StdRng::seed_from_u64(rng);
                 let t0 = Instant::now();

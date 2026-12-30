@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long)]
     no_radix: bool,
 
+    /// Glimmer only: make speculative decoding match plain greedy decode bit for bit (slower)
+    #[arg(long)]
+    exact_verify: bool,
+
     /// Sync `~/.pi/agent/models.json` on startup so Pi Agent can immediately select local Gallop models
     #[arg(long)]
     sync_pi: bool,
@@ -66,6 +70,7 @@ async fn main() -> Result<()> {
     cfg.max_context_tokens = cli.context_len;
     cfg.enable_dspark = !cli.no_dspark;
     cfg.enable_radix_cache = !cli.no_radix;
+    cfg.exact_verify = cli.exact_verify;
 
     let runtime = Arc::new(GallopRuntime::new(cfg.clone())?);
     let discovered = runtime.scan_models();

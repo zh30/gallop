@@ -41,7 +41,7 @@
 
 ## 实测性能（Apple M2 Max · 38 核 GPU · 64 GB UMA）
 
-基于真实权重实测，`0` NaN，严格通过贪心与投机解码比特级一致性验证：
+基于真实权重实测，`0` NaN。Qwen4 与 Inkling-2-Mini 通过贪心与投机解码比特级一致性验证；Muse Glimmer 默认用更快的 FP16 内核验证草稿，输出可能与普通贪心解码不同，需要逐位一致时用 `--exact-verify` 启动 `gallopd`：
 
 | 模型 | 测试场景 | 实测吞吐 | 延迟与说明 |
 |---|---|---:|---|
@@ -134,6 +134,8 @@ bash tools/bundle_macos_app.sh
   --sync-claude \
   --sync-pi
 ```
+
+使用 Muse Glimmer 时，如需投机解码与普通贪心解码逐位一致，给 `gallopd` 加上 `--exact-verify`（投机速度会下降）。
 
 随后可打开控制中心或直接使用命令行 Agent：
 
